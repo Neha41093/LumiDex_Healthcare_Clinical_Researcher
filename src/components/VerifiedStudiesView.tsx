@@ -12,34 +12,58 @@ import {
   Layers,
   FileText
 } from 'lucide-react';
-import { PubMedStudy, EuropePMCStudy } from '../types';
+import { PubMedStudy, EuropePMCStudy, OpenAlexStudy } from '../types';
 
 interface VerifiedStudiesViewProps {
   pubmedStudies: PubMedStudy[];
   europePmcStudies: EuropePMCStudy[];
+  openAlexStudies?: OpenAlexStudy[];
   onOpenDetailModal: (study: any) => void;
 }
 
 export const VerifiedStudiesView: React.FC<VerifiedStudiesViewProps> = ({
   pubmedStudies,
   europePmcStudies,
+  openAlexStudies = [],
   onOpenDetailModal
 }) => {
   const [filterLevel, setFilterLevel] = useState<string>('all');
+  const [repoFilter, setRepoFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  // Combine studies
+  // Combine studies across PubMed, OpenAlex, Europe PMC, and medRxiv/bioRxiv
   const allStudies = [
-    ...pubmedStudies.map((s) => ({ ...s, repo: 'PubMed', display_date: s.pub_date })),
-    ...europePmcStudies.map((s) => ({
+    ...pubmedStudies.map((s) => ({
       ...s,
-      repo: s.source_type.includes('Preprint') ? 'Preprint (bioRxiv/medRxiv)' : 'Europe PMC',
+      repo: 'PubMed',
+      repoKey: 'pubmed',
+      display_date: s.pub_date,
+      citations: 0,
+      oa_url: ''
+    })),
+    ...openAlexStudies.map((s) => ({
+      ...s,
+      repo: 'OpenAlex',
+      repoKey: 'openalex',
+      pmid: '',
       total_domain_hits: 0,
-      mesh_terms: [] as string[],
+      mesh_terms: s.institutions || ([] as string[]),
       display_date: s.pub_year
-    }))
+    })),
+    ...europePmcStudies.map((s) => {
+      const isPreprint = (s.source_type || '').toLowerCase().includes('preprint');
+      return {
+        ...s,
+        repo: isPreprint ? s.source_type : 'Europe PMC',
+        repoKey: isPreprint ? 'preprint' : 'europepmc',
+        total_domain_hits: 0,
+        mesh_terms: [] as string[],
+        display_date: s.pub_year,
+        oa_url: ''
+      };
+    })
   ];
 
   const filtered = allStudies.filter((study) => {
@@ -47,10 +71,12 @@ export const VerifiedStudiesView: React.FC<VerifiedStudiesViewProps> = ({
       filterLevel === 'all' ||
       (study.evidence_hierarchy?.level || '').toLowerCase().includes(filterLevel.toLowerCase());
 
+    const matchesRepo = repoFilter === 'all' || study.repoKey === repoFilter;
+
     const textToMatch = `${study.title} ${study.authors} ${study.journal} ${study.abstract || ''}`.toLowerCase();
     const matchesSearch = !searchQuery.trim() || textToMatch.includes(searchQuery.toLowerCase());
 
-    return matchesLevel && matchesSearch;
+    return matchesLevel && matchesRepo && matchesSearch;
   });
 
   const handleCopyCitation = (study: any, e: React.MouseEvent) => {
@@ -76,38 +102,64 @@ export const VerifiedStudiesView: React.FC<VerifiedStudiesViewProps> = ({
   return (
     <div className="space-y-4">
       {/* Search and Filters Header */}
-      <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-2xs flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-        <div className="relative flex-1 max-w-md">
-          <Search className="w-3.5 h-3.5 absolute left-3 top-3 text-slate-400" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Filter verified studies by keyword, author, endpoint..."
-            className="w-full pl-9 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-200 focus:bg-white focus:border-blue-500 rounded-lg text-slate-800"
-          />
+      <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-2xs space-y-3">
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+          <div className="relative flex-1 max-w-md">
+            <Search className="w-3.5 h-3.5 absolute left-3 top-3 text-slate-400" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Filter verified studies by keyword, author, journal, DOI..."
+              className="w-full pl-9 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-200 focus:bg-white focus:border-blue-500 rounded-lg text-slate-800"
+            />
+          </div>
+
+          {/* Evidence Hierarchy Filter Buttons */}
+          <div className="flex items-center space-x-1.5 overflow-x-auto no-scrollbar">
+            <span className="text-[11px] font-medium text-slate-400 pl-1 pr-1">Evidence:</span>
+            {[
+              { id: 'all', label: 'All Levels' },
+              { id: '1', label: 'Level 1 (SR / RCT)' },
+              { id: '2', label: 'Level 2 (Cohort)' },
+              { id: '3', label: 'Level 3 (RWE)' },
+              { id: '4', label: 'Level 4 (Preclinical)' },
+            ].map((lvl) => (
+              <button
+                key={lvl.id}
+                onClick={() => setFilterLevel(lvl.id)}
+                className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                  filterLevel === lvl.id
+                    ? 'bg-blue-600 text-white'
+                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                }`}
+              >
+                {lvl.label}
+              </button>
+            ))}
+          </div>
         </div>
 
-        {/* Evidence Hierarchy Filter Buttons */}
-        <div className="flex items-center space-x-1.5 overflow-x-auto no-scrollbar">
-          <span className="text-[11px] font-medium text-slate-400 pl-1 pr-1">Evidence:</span>
+        {/* Source Repository Filter */}
+        <div className="flex items-center space-x-1.5 overflow-x-auto no-scrollbar pt-2 border-t border-slate-100">
+          <span className="text-[11px] font-medium text-slate-400 pl-1 pr-1">Source:</span>
           {[
-            { id: 'all', label: 'All Levels' },
-            { id: '1', label: 'Level 1 (SR / RCT)' },
-            { id: '2', label: 'Level 2 (Cohort)' },
-            { id: '3', label: 'Level 3 (RWE)' },
-            { id: '4', label: 'Level 4 (Preclinical)' },
-          ].map((lvl) => (
+            { id: 'all', label: `All (${allStudies.length})` },
+            { id: 'pubmed', label: `PubMed (${pubmedStudies.length})` },
+            { id: 'openalex', label: `OpenAlex (${openAlexStudies.length})` },
+            { id: 'preprint', label: `medRxiv / bioRxiv (${allStudies.filter(s => s.repoKey === 'preprint').length})` },
+            { id: 'europepmc', label: `Europe PMC (${allStudies.filter(s => s.repoKey === 'europepmc').length})` },
+          ].map((src) => (
             <button
-              key={lvl.id}
-              onClick={() => setFilterLevel(lvl.id)}
-              className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
-                filterLevel === lvl.id
-                  ? 'bg-blue-600 text-white'
+              key={src.id}
+              onClick={() => setRepoFilter(src.id)}
+              className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                repoFilter === src.id
+                  ? 'bg-slate-900 text-white'
                   : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
               }`}
             >
-              {lvl.label}
+              {src.label}
             </button>
           ))}
         </div>
@@ -156,6 +208,26 @@ export const VerifiedStudiesView: React.FC<VerifiedStudiesViewProps> = ({
                     <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-slate-100 text-slate-700 border border-slate-200">
                       {study.repo}
                     </span>
+
+                    {/* Verified Citation Count (OpenAlex / Europe PMC) */}
+                    {typeof study.citations === 'number' && study.citations > 0 && (
+                      <span className="px-2 py-0.5 rounded text-[11px] font-mono font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                        {study.citations.toLocaleString()} citations
+                      </span>
+                    )}
+
+                    {/* Direct Open Access PDF Link when verified */}
+                    {study.oa_url && (
+                      <a
+                        href={study.oa_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={(e) => e.stopPropagation()}
+                        className="px-2 py-0.5 rounded text-[11px] font-semibold bg-sky-50 text-sky-800 border border-sky-200 hover:bg-sky-100 transition-colors"
+                      >
+                        Open Access Full Text
+                      </a>
+                    )}
                   </div>
 
                   <div className="flex items-center space-x-1 self-end sm:self-auto">

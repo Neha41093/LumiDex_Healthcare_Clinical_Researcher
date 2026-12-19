@@ -10,7 +10,16 @@ import {
   Sparkles,
   Layers
 } from 'lucide-react';
-import { ScraperResponse, PubMedStudy, ClinicalTrial, EuropePMCStudy } from '../types';
+import {
+  ScraperResponse,
+  PubMedStudy,
+  ClinicalTrial,
+  EuropePMCStudy,
+  OpenAlexStudy,
+  FdaRegulatoryRecord,
+  MolecularProfile,
+  NihGrant,
+} from '../types';
 
 interface TopResearchedTopicModuleProps {
   data: ScraperResponse;
@@ -38,15 +47,27 @@ interface TopicInsight {
 }
 
 /**
- * Analyzes scraped studies to identify the most researched molecule/topic
- * weighted by citation volume, domain hits, and clinical trial evidence tiers.
+ * Analyzes scraped records across all active repositories to identify the most
+ * researched molecule/topic weighted by verified citations, clinical phases,
+ * and regulatory/mechanistic coverage.
  */
 export function analyzeTopResearchTopic(data: ScraperResponse): TopicInsight {
   const pubmedList: PubMedStudy[] = data.verified_studies?.pubmed_literature || [];
   const trialsList: ClinicalTrial[] = data.verified_studies?.clinical_trials || [];
   const preprintsList: EuropePMCStudy[] = data.verified_studies?.europe_pmc_preprints || [];
-  
-  const totalStudies = pubmedList.length + trialsList.length + preprintsList.length;
+  const openAlexList: OpenAlexStudy[] = data.verified_studies?.openalex_literature || [];
+  const fdaList: FdaRegulatoryRecord[] = data.verified_studies?.fda_regulatory || [];
+  const molecularList: MolecularProfile[] = data.verified_studies?.molecular_profiles || [];
+  const grantsList: NihGrant[] = data.verified_studies?.nih_grants || [];
+
+  const totalStudies =
+    pubmedList.length +
+    trialsList.length +
+    preprintsList.length +
+    openAlexList.length +
+    fdaList.length +
+    molecularList.length +
+    grantsList.length;
 
   if (totalStudies === 0) {
     return {
@@ -55,7 +76,7 @@ export function analyzeTopResearchTopic(data: ScraperResponse): TopicInsight {
       studyCount: 0,
       totalStudies: 0,
       studySharePct: 0,
-      evidenceTierSummary: 'No verified studies indexed yet',
+      evidenceTierSummary: 'No verified records indexed yet',
       dominantIndications: [],
       coResearchedMolecules: [],
       landmarkStudy: null
@@ -67,12 +88,10 @@ export function analyzeTopResearchTopic(data: ScraperResponse): TopicInsight {
   const areaCounts: Record<string, number> = {};
   const allIndications: Record<string, number> = {};
 
-  // Helper to extract clean molecule name
-  const cleanMoleculeName = (raw?: string, title?: string): string => {
+  const cleanMoleculeName = (raw?: string): string => {
     if (raw && raw.trim() && raw.trim() !== 'Clinical Candidate') {
       return raw.replace(/^(Drug|Biological|Other):\s*/i, '').trim();
     }
-    // Try extracting from query or title keywords if raw missing
     if (data.query) {
       const q = data.query.trim();
       if (q.length > 2 && q.length < 40) return q;
@@ -80,69 +99,90 @@ export function analyzeTopResearchTopic(data: ScraperResponse): TopicInsight {
     return 'Lead Therapeutic Candidate';
   };
 
-  // 1. Process PubMed studies
-  pubmedList.forEach((p) => {
-    const mol = cleanMoleculeName(p.molecule_or_product, p.title);
-    const area = p.therapeutic_area || data.therapeutic_area || 'Clinical Medicine';
-    const impactScore = (p.evidence_hierarchy?.score || 80) + (p.total_domain_hits > 1000 ? 30 : 10);
-
+  const registerRecord = (mol: string, area: string, impactScore: number, item: any, type: string) => {
     if (!moleculeStats[mol]) {
       moleculeStats[mol] = { count: 0, weightedImpact: 0, area, items: [] };
     }
     moleculeStats[mol].count += 1;
     moleculeStats[mol].weightedImpact += impactScore;
-    moleculeStats[mol].items.push({ item: p, score: impactScore, type: 'PubMed' });
-
+    moleculeStats[mol].items.push({ item, score: impactScore, type });
     areaCounts[area] = (areaCounts[area] || 0) + 1;
+  };
 
+  // 1. PubMed studies
+  pubmedList.forEach((p) => {
+    const mol = cleanMoleculeName(p.molecule_or_product);
+    const area = p.therapeutic_area || data.therapeutic_area || 'Clinical Medicine';
+    const impactScore = (p.evidence_hierarchy?.score || 80) + (p.total_domain_hits > 1000 ? 30 : 10);
+    registerRecord(mol, area, impactScore, p, 'PubMed');
     (p.mesh_terms || []).forEach((term) => {
       allIndications[term] = (allIndications[term] || 0) + 1;
     });
   });
 
-  // 2. Process Clinical Trials
+  // 2. Clinical Trials (ClinicalTrials.gov + ISRCTN)
   trialsList.forEach((t) => {
     const molRaw = t.molecule_or_product || (t.interventions && t.interventions[0]);
-    const mol = cleanMoleculeName(molRaw, t.title);
+    const mol = cleanMoleculeName(molRaw);
     const area = t.therapeutic_area || data.therapeutic_area || 'Interventional Protocols';
-    
-    // Higher weight for Phase 3 and large enrollment
     const isPhase3 = (t.phase || '').toLowerCase().includes('phase 3');
     const impactScore = (isPhase3 ? 110 : 85) + (t.enrollment > 500 ? 35 : 15);
-
-    if (!moleculeStats[mol]) {
-      moleculeStats[mol] = { count: 0, weightedImpact: 0, area, items: [] };
-    }
-    moleculeStats[mol].count += 1;
-    moleculeStats[mol].weightedImpact += impactScore;
-    moleculeStats[mol].items.push({ item: t, score: impactScore, type: 'Trial' });
-
-    areaCounts[area] = (areaCounts[area] || 0) + 1;
-
+    registerRecord(mol, area, impactScore, t, 'Trial');
     (t.conditions || []).forEach((c) => {
       allIndications[c] = (allIndications[c] || 0) + 1;
     });
   });
 
-  // 3. Process Europe PMC
+  // 3. Europe PMC & medRxiv / bioRxiv preprints
   preprintsList.forEach((e) => {
-    const mol = cleanMoleculeName(e.molecule_or_product, e.title);
+    const mol = cleanMoleculeName(e.molecule_or_product);
     const area = e.therapeutic_area || data.therapeutic_area || 'Biomedical Preprints';
-    const impactScore = 75 + Math.min(e.citations * 8, 80);
+    const impactScore = 75 + Math.min((e.citations || 0) * 8, 80);
+    registerRecord(mol, area, impactScore, e, 'Preprint');
+  });
 
-    if (!moleculeStats[mol]) {
-      moleculeStats[mol] = { count: 0, weightedImpact: 0, area, items: [] };
-    }
-    moleculeStats[mol].count += 1;
-    moleculeStats[mol].weightedImpact += impactScore;
-    moleculeStats[mol].items.push({ item: e, score: impactScore, type: 'Preprint' });
+  // 4. OpenAlex peer-reviewed literature
+  openAlexList.forEach((o) => {
+    const mol = cleanMoleculeName(o.molecule_or_product);
+    const area = o.therapeutic_area || data.therapeutic_area || 'Scholarly Literature';
+    const impactScore = 82 + Math.min(Math.round(Math.log10((o.citations || 0) + 1) * 28), 65);
+    registerRecord(mol, area, impactScore, o, 'OpenAlex');
+  });
 
-    areaCounts[area] = (areaCounts[area] || 0) + 1;
+  // 5. openFDA regulatory dossiers
+  fdaList.forEach((f) => {
+    const mol = cleanMoleculeName(f.generic_name || f.brand_name);
+    const area = f.therapeutic_area || data.therapeutic_area || 'Regulatory Pharmacology';
+    const impactScore = 105 + (f.approval_date ? 15 : 0);
+    registerRecord(mol, area, impactScore, f, 'openFDA');
+    (f.pharm_class || []).slice(0, 2).forEach((cls) => {
+      allIndications[cls] = (allIndications[cls] || 0) + 1;
+    });
+  });
+
+  // 6. ChEMBL / PubChem molecular profiles
+  molecularList.forEach((m) => {
+    const mol = cleanMoleculeName(m.name);
+    const area = m.therapeutic_area || data.therapeutic_area || 'Molecular Pharmacology';
+    const impactScore = 90 + (m.max_phase ? m.max_phase * 5 : 0);
+    registerRecord(mol, area, impactScore, m, 'Molecular');
+    (m.mechanisms || []).slice(0, 2).forEach((mech) => {
+      if (mech.mechanism_of_action) {
+        allIndications[mech.mechanism_of_action] = (allIndications[mech.mechanism_of_action] || 0) + 1;
+      }
+    });
+  });
+
+  // 7. NIH RePORTER grants
+  grantsList.forEach((g) => {
+    const mol = cleanMoleculeName(g.molecule_or_product || data.query);
+    const area = g.therapeutic_area || data.therapeutic_area || 'Federally Funded Research';
+    const impactScore = 78 + (g.award_amount && g.award_amount > 500000 ? 15 : 5);
+    registerRecord(mol, area, impactScore, g, 'NIHGrant');
   });
 
   // Determine top molecule by weighted impact & study frequency
   const sortedMolecules = Object.entries(moleculeStats).sort((a, b) => {
-    // Primary: weighted impact; Secondary: count
     if (b[1].weightedImpact !== a[1].weightedImpact) {
       return b[1].weightedImpact - a[1].weightedImpact;
     }
@@ -157,7 +197,7 @@ export function analyzeTopResearchTopic(data: ScraperResponse): TopicInsight {
   const sortedAreas = Object.entries(areaCounts).sort((a, b) => b[1] - a[1]);
   const topTherapeuticArea = sortedAreas[0] ? sortedAreas[0][0] : (data.therapeutic_area || 'Biomedical Science');
 
-  // Find single landmark study backing this top topic
+  // Find single landmark record backing this top topic
   let landmarkStudy: TopicInsight['landmarkStudy'] = null;
   if (topMeta.items.length > 0) {
     const highestScoring = [...topMeta.items].sort((a, b) => b.score - a.score)[0];
@@ -168,24 +208,61 @@ export function analyzeTopResearchTopic(data: ScraperResponse): TopicInsight {
         title: raw.title,
         source: 'NCBI PubMed',
         journalOrPhase: raw.journal,
-        citationText: raw.total_domain_hits ? `${raw.total_domain_hits.toLocaleString()} domain citations / hits` : 'Pivotal Citation',
+        citationText: raw.total_domain_hits ? `${raw.total_domain_hits.toLocaleString()} domain hits` : 'Peer-Reviewed Index',
         rawItem: raw
       };
     } else if (highestScoring.type === 'Trial') {
+      const isIsrctn = String(raw.id || '').startsWith('ISRCTN') || (raw.source_type || '').toLowerCase().includes('isrctn');
       landmarkStudy = {
         id: raw.id,
         title: raw.title,
-        source: 'ClinicalTrials.gov',
+        source: isIsrctn ? 'ISRCTN Registry' : 'ClinicalTrials.gov',
         journalOrPhase: raw.phase || 'Interventional Protocol',
         citationText: raw.enrollment ? `${raw.enrollment.toLocaleString()} patients enrolled` : 'Registered Protocol',
+        rawItem: raw
+      };
+    } else if (highestScoring.type === 'OpenAlex') {
+      landmarkStudy = {
+        id: raw.doi ? `DOI:${raw.doi}` : raw.id,
+        title: raw.title,
+        source: 'OpenAlex',
+        journalOrPhase: raw.journal || 'Peer-Reviewed Journal',
+        citationText: `${(raw.citations || 0).toLocaleString()} verified citations`,
+        rawItem: raw
+      };
+    } else if (highestScoring.type === 'openFDA') {
+      landmarkStudy = {
+        id: raw.application_number || raw.id,
+        title: `${raw.brand_name}${raw.generic_name && raw.generic_name !== raw.brand_name ? ` (${raw.generic_name})` : ''} — FDA Regulatory Dossier`,
+        source: 'openFDA (FDA)',
+        journalOrPhase: raw.sponsor || 'FDA Approved Product',
+        citationText: raw.approval_date ? `Approved ${raw.approval_date}` : 'FDA Drugs@FDA Record',
+        rawItem: raw
+      };
+    } else if (highestScoring.type === 'Molecular') {
+      landmarkStudy = {
+        id: raw.chembl_id || (raw.pubchem_cid ? `CID ${raw.pubchem_cid}` : raw.id),
+        title: `${raw.name}${raw.molecule_type ? ` (${raw.molecule_type})` : ''} — Molecular Profile`,
+        source: 'ChEMBL / PubChem',
+        journalOrPhase: raw.molecular_formula || (raw.max_phase ? `Max Phase ${raw.max_phase}` : 'Chemical Entity'),
+        citationText: raw.mechanisms?.length ? raw.mechanisms[0].mechanism_of_action : 'Verified Compound Record',
+        rawItem: raw
+      };
+    } else if (highestScoring.type === 'NIHGrant') {
+      landmarkStudy = {
+        id: raw.id,
+        title: raw.title,
+        source: 'NIH RePORTER',
+        journalOrPhase: raw.organization || 'NIH-Funded Grant',
+        citationText: raw.award_amount ? `$${raw.award_amount.toLocaleString()} (FY${raw.fiscal_year})` : `FY${raw.fiscal_year || 'Active'} Grant`,
         rawItem: raw
       };
     } else {
       landmarkStudy = {
         id: raw.id,
         title: raw.title,
-        source: 'Europe PMC',
-        journalOrPhase: raw.journal || 'Peer-Reviewed Literature',
+        source: raw.source_type || 'Europe PMC',
+        journalOrPhase: raw.journal || 'Biomedical Preprint',
         citationText: `${raw.citations || 0} citations`,
         rawItem: raw
       };
@@ -206,10 +283,9 @@ export function analyzeTopResearchTopic(data: ScraperResponse): TopicInsight {
 
   // Evidence tier summary
   const phase3Count = data.metrics?.phase_distribution?.['Phase 3'] ?? trialsList.filter(t => (t.phase || '').includes('3')).length;
-  const totalScraped = data.metrics?.summary_counts?.total_studies_scraped || totalStudies;
   const studySharePct = Math.round((topMeta.count / Math.max(totalStudies, 1)) * 100);
 
-  let evidenceTierSummary = `${topMeta.count} of ${totalStudies} studies (${studySharePct}%)`;
+  let evidenceTierSummary = `${topMeta.count} of ${totalStudies} records (${studySharePct}%)`;
   if (phase3Count > 0) {
     evidenceTierSummary += ` · Includes ${phase3Count} Phase 3 pivotal trial${phase3Count > 1 ? 's' : ''}`;
   }

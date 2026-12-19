@@ -27,7 +27,7 @@ export interface PubMedStudy {
 }
 
 export interface ClinicalTrial {
-  id: string; // NCT ID
+  id: string; // NCT or ISRCTN ID
   source_type: string;
   title: string;
   official_title: string;
@@ -42,6 +42,7 @@ export interface ClinicalTrial {
   interventions: string[];
   primary_endpoints: string[];
   summary: string;
+  countries?: string[];
   url: string;
   evidence_tier: string;
   evidence_score: number;
@@ -65,6 +66,101 @@ export interface EuropePMCStudy {
   url: string;
   evidence_hierarchy: EvidenceHierarchy;
   commercial_relevance: 'High' | 'Moderate';
+  data_provenance: string;
+  therapeutic_area?: string;
+  molecule_or_product?: string;
+}
+
+export interface OpenAlexStudy {
+  id: string;
+  openalex_id?: string;
+  source_type: string;
+  title: string;
+  authors: string;
+  institutions?: string[];
+  journal: string;
+  pub_year: string;
+  doi?: string;
+  citations: number;
+  is_open_access: boolean;
+  oa_url?: string;
+  abstract: string;
+  url: string;
+  evidence_hierarchy: EvidenceHierarchy;
+  commercial_relevance: 'High' | 'Moderate';
+  data_provenance: string;
+  therapeutic_area?: string;
+  molecule_or_product?: string;
+}
+
+export interface FdaRegulatoryRecord {
+  id: string;
+  source_type: string;
+  title: string;
+  brand_name: string;
+  generic_name: string;
+  application_number: string;
+  sponsor: string;
+  approval_date: string;
+  marketing_status: string;
+  dosage_forms: string[];
+  routes: string[];
+  pharm_class: string[];
+  has_boxed_warning: boolean;
+  boxed_warning_excerpt?: string;
+  indications_excerpt?: string;
+  faers_top_reactions: Array<{ term: string; count: number }>;
+  url: string;
+  data_provenance: string;
+  therapeutic_area?: string;
+  molecule_or_product?: string;
+}
+
+export interface MolecularMechanism {
+  action_type: string;
+  mechanism_of_action: string;
+  target_chembl_id?: string;
+}
+
+export interface MolecularProfile {
+  id: string;
+  source_type: string;
+  title: string;
+  name: string;
+  chembl_id?: string;
+  pubchem_cid?: string;
+  molecule_type: string;
+  max_phase: number | null;
+  first_approval: number | null;
+  black_box_warning: boolean;
+  atc_classifications: string[];
+  molecular_formula?: string;
+  molecular_weight?: string;
+  mechanisms: MolecularMechanism[];
+  description?: string;
+  url: string;
+  pubchem_url?: string;
+  data_provenance: string;
+  therapeutic_area?: string;
+  molecule_or_product?: string;
+}
+
+export interface NihGrant {
+  id: string;
+  appl_id?: string;
+  source_type: string;
+  title: string;
+  principal_investigators: string;
+  organization: string;
+  location?: string;
+  nih_institute: string;
+  nih_institute_name: string;
+  fiscal_year: number | null;
+  award_amount: number | null;
+  start_date?: string;
+  end_date?: string;
+  abstract: string;
+  url: string;
   data_provenance: string;
   therapeutic_area?: string;
   molecule_or_product?: string;
@@ -103,7 +199,13 @@ export interface AnalyticsMetrics {
     total_studies_scraped: number;
     pubmed_papers: number;
     clinical_trials: number;
+    isrctn_trials?: number;
     europe_pmc_preprints: number;
+    preprints_medrxiv_biorxiv?: number;
+    openalex_papers?: number;
+    fda_regulatory_records?: number;
+    molecular_profiles?: number;
+    nih_grants?: number;
     healthcare_datasets_matched: number;
     total_patients_enrolled: number;
     actively_recruiting_trials: number;
@@ -144,11 +246,16 @@ export interface ScraperResponse {
   source: string;
   timestamp: string;
   execution_duration_sec: number;
+  active_sources?: string[];
   metrics: AnalyticsMetrics;
   verified_studies: {
     pubmed_literature: PubMedStudy[];
     clinical_trials: ClinicalTrial[];
     europe_pmc_preprints: EuropePMCStudy[];
+    openalex_literature?: OpenAlexStudy[];
+    fda_regulatory?: FdaRegulatoryRecord[];
+    molecular_profiles?: MolecularProfile[];
+    nih_grants?: NihGrant[];
   };
   healthcare_datasets: HealthcareDataset[];
   execution_meta?: ExecutionMeta;

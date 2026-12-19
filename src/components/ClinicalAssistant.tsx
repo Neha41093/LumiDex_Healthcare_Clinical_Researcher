@@ -148,11 +148,35 @@ export const ClinicalAssistant: React.FC<ClinicalAssistantProps> = ({
     );
     if (pubmed) return pubmed;
 
-    // Check Europe PMC
+    // Check Europe PMC / preprints
     const epmc = studyData.verified_studies.europe_pmc_preprints?.find(
       (e) => e.id.toLowerCase() === cleanId.toLowerCase()
     );
-    return epmc || null;
+    if (epmc) return epmc;
+
+    // Check OpenAlex
+    const oax = studyData.verified_studies.openalex_literature?.find(
+      (o) => o.id.toLowerCase() === cleanId.toLowerCase() || (o.openalex_id || '').toLowerCase() === cleanId.toLowerCase()
+    );
+    if (oax) return oax;
+
+    // Check openFDA
+    const fda = studyData.verified_studies.fda_regulatory?.find(
+      (f) => f.id.toLowerCase() === cleanId.toLowerCase() || f.application_number.toLowerCase() === cleanId.toLowerCase()
+    );
+    if (fda) return fda;
+
+    // Check ChEMBL / PubChem
+    const mol = studyData.verified_studies.molecular_profiles?.find(
+      (m) => m.id.toLowerCase() === cleanId.toLowerCase() || (m.chembl_id || '').toLowerCase() === cleanId.toLowerCase()
+    );
+    if (mol) return mol;
+
+    // Check NIH RePORTER grants
+    const grant = studyData.verified_studies.nih_grants?.find(
+      (g) => g.id.toLowerCase() === cleanId.toLowerCase()
+    );
+    return grant || null;
   };
 
   // Helper to open trial, study, search, or tab
@@ -195,7 +219,7 @@ export const ClinicalAssistant: React.FC<ClinicalAssistantProps> = ({
   };
 
   // Render an inline line of text with markdown styling and [[type:id|label]] tags
-  const renderInlineFormatted = (text: string) => {
+  const renderInlineFormatted = (text: string, isUser: boolean = false) => {
     const parts = [];
     const linkRegex = /\[\[(trial|study|tab|search):([^|\]]+)\|([^\]]+)\]\]/g;
     let lastIndex = 0;
@@ -244,10 +268,18 @@ export const ClinicalAssistant: React.FC<ClinicalAssistantProps> = ({
         <span key={i}>
           {segments.map((seg, j) => {
             if (seg.startsWith('**') && seg.endsWith('**')) {
-              return <strong key={j} className="font-semibold text-slate-900">{seg.slice(2, -2)}</strong>;
+              return (
+                <strong key={j} className={`font-semibold ${isUser ? 'text-white' : 'text-slate-900'}`}>
+                  {seg.slice(2, -2)}
+                </strong>
+              );
             }
             if (seg.startsWith('*') && seg.endsWith('*')) {
-              return <em key={j} className="italic text-slate-700">{seg.slice(1, -1)}</em>;
+              return (
+                <em key={j} className={`italic ${isUser ? 'text-white/95' : 'text-slate-700'}`}>
+                  {seg.slice(1, -1)}
+                </em>
+              );
             }
             return seg;
           })}
@@ -257,7 +289,7 @@ export const ClinicalAssistant: React.FC<ClinicalAssistantProps> = ({
   };
 
   // Structured multi-part message renderer for complete analyses
-  const renderMessageContent = (text: string) => {
+  const renderMessageContent = (text: string, isUser: boolean = false) => {
     const lines = text.split('\n');
     const elements: React.ReactNode[] = [];
 
@@ -273,10 +305,17 @@ export const ClinicalAssistant: React.FC<ClinicalAssistantProps> = ({
       if (trimmed.startsWith('> ') || trimmed.startsWith('>')) {
         const quoteContent = trimmed.replace(/^>\s*/, '');
         elements.push(
-          <div key={`quote-${idx}`} className="my-2 pl-3 py-1.5 border-l-3 border-blue-500 bg-blue-50/60 rounded-r-lg text-slate-800 text-[11.5px] italic leading-relaxed shadow-2xs">
+          <div
+            key={`quote-${idx}`}
+            className={`my-2 pl-3 py-1.5 border-l-3 rounded-r-lg text-[11.5px] italic leading-relaxed shadow-2xs ${
+              isUser
+                ? 'border-sky-400 bg-white/10 text-white'
+                : 'border-blue-500 bg-blue-50/60 text-slate-800'
+            }`}
+          >
             <div className="flex items-start space-x-1.5">
-              <span className="text-blue-600 font-serif text-base leading-none select-none">“</span>
-              <div className="flex-1">{renderInlineFormatted(quoteContent)}</div>
+              <span className={`${isUser ? 'text-sky-300' : 'text-blue-600'} font-serif text-base leading-none select-none`}>“</span>
+              <div className="flex-1">{renderInlineFormatted(quoteContent, isUser)}</div>
             </div>
           </div>
         );
@@ -287,10 +326,10 @@ export const ClinicalAssistant: React.FC<ClinicalAssistantProps> = ({
       if (trimmed.startsWith('### ')) {
         const headingText = trimmed.replace(/^###\s+/, '');
         elements.push(
-          <div key={`h3-${idx}`} className="pt-2 pb-1 border-b border-slate-200/80 mb-1.5">
-            <h4 className="text-[12px] font-bold text-slate-900 flex items-center space-x-1.5 tracking-tight">
-              <span className="w-1.5 h-1.5 rounded-full bg-blue-600 shrink-0" />
-              <span>{renderInlineFormatted(headingText)}</span>
+          <div key={`h3-${idx}`} className={`pt-2 pb-1 border-b mb-1.5 ${isUser ? 'border-white/20' : 'border-slate-200/80'}`}>
+            <h4 className={`text-[12px] font-bold flex items-center space-x-1.5 tracking-tight ${isUser ? 'text-white' : 'text-slate-900'}`}>
+              <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${isUser ? 'bg-sky-300' : 'bg-blue-600'}`} />
+              <span>{renderInlineFormatted(headingText, isUser)}</span>
             </h4>
           </div>
         );
@@ -301,8 +340,8 @@ export const ClinicalAssistant: React.FC<ClinicalAssistantProps> = ({
       if (trimmed.startsWith('#### ')) {
         const headingText = trimmed.replace(/^####\s+/, '');
         elements.push(
-          <h5 key={`h4-${idx}`} className="text-[11px] font-bold text-slate-800 pt-1.5 pb-0.5 tracking-tight">
-            {renderInlineFormatted(headingText)}
+          <h5 key={`h4-${idx}`} className={`text-[11px] font-bold pt-1.5 pb-0.5 tracking-tight ${isUser ? 'text-white' : 'text-slate-800'}`}>
+            {renderInlineFormatted(headingText, isUser)}
           </h5>
         );
         return;
@@ -312,9 +351,9 @@ export const ClinicalAssistant: React.FC<ClinicalAssistantProps> = ({
       if (trimmed.startsWith('• ') || trimmed.startsWith('- ')) {
         const bulletContent = trimmed.replace(/^[•\-]\s+/, '');
         elements.push(
-          <div key={`bullet-${idx}`} className="flex items-start space-x-2 my-1 text-slate-700 leading-relaxed">
-            <span className="text-blue-500 font-bold text-[10px] shrink-0 mt-0.5">•</span>
-            <div className="flex-1">{renderInlineFormatted(bulletContent)}</div>
+          <div key={`bullet-${idx}`} className={`flex items-start space-x-2 my-1 leading-relaxed ${isUser ? 'text-white' : 'text-slate-700'}`}>
+            <span className={`${isUser ? 'text-sky-300' : 'text-blue-500'} font-bold text-[10px] shrink-0 mt-0.5`}>•</span>
+            <div className="flex-1">{renderInlineFormatted(bulletContent, isUser)}</div>
           </div>
         );
         return;
@@ -324,9 +363,9 @@ export const ClinicalAssistant: React.FC<ClinicalAssistantProps> = ({
       const numMatch = trimmed.match(/^(\d+)\.\s+(.*)/);
       if (numMatch) {
         elements.push(
-          <div key={`num-${idx}`} className="flex items-start space-x-2 my-1 text-slate-700 leading-relaxed">
-            <span className="text-blue-600 font-bold text-[11px] shrink-0 font-mono">{numMatch[1]}.</span>
-            <div className="flex-1">{renderInlineFormatted(numMatch[2])}</div>
+          <div key={`num-${idx}`} className={`flex items-start space-x-2 my-1 leading-relaxed ${isUser ? 'text-white' : 'text-slate-700'}`}>
+            <span className={`${isUser ? 'text-sky-300' : 'text-blue-600'} font-bold text-[11px] shrink-0 font-mono`}>{numMatch[1]}.</span>
+            <div className="flex-1">{renderInlineFormatted(numMatch[2], isUser)}</div>
           </div>
         );
         return;
@@ -334,8 +373,8 @@ export const ClinicalAssistant: React.FC<ClinicalAssistantProps> = ({
 
       // Regular Paragraph Line
       elements.push(
-        <p key={`p-${idx}`} className="my-0.5 text-slate-700 leading-relaxed">
-          {renderInlineFormatted(trimmed)}
+        <p key={`p-${idx}`} className={`my-0.5 leading-relaxed ${isUser ? 'text-white font-medium' : 'text-slate-700'}`}>
+          {renderInlineFormatted(trimmed, isUser)}
         </p>
       );
     });
@@ -453,7 +492,7 @@ export const ClinicalAssistant: React.FC<ClinicalAssistantProps> = ({
                       : 'bg-slate-50/90 border border-slate-200/80 text-slate-800 rounded-bl-none'
                   }`}
                 >
-                  {renderMessageContent(msg.text)}
+                  {renderMessageContent(msg.text, msg.sender === 'user')}
                 </div>
                 <span className="text-[9px] text-slate-400 mt-1 px-1 font-mono">
                   {msg.timestamp}

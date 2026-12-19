@@ -1,23 +1,16 @@
 import React from 'react';
 import { 
   Activity, 
-  Download, 
-  RefreshCw, 
-  ChevronDown,
-  Database,
-  Layers,
-  Sparkles
+  RefreshCw
 } from 'lucide-react';
 
 interface HeaderProps {
-  onExportData: (format: 'json' | 'csv') => void;
   hasData: boolean;
   isScraping: boolean;
   onRefreshScrape?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
-  onExportData,
   hasData,
   isScraping,
   onRefreshScrape
@@ -82,7 +75,7 @@ export const Header: React.FC<HeaderProps> = ({
               <Activity className="w-5 h-5 text-sky-300 group-hover:scale-110 transition-transform duration-200" />
             </div>
 
-            {/* Brand Title, Description & Repositories Tag */}
+            {/* Brand Title & Description */}
             <div className="flex flex-col justify-center">
               <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
                 <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-white">
@@ -90,15 +83,6 @@ export const Header: React.FC<HeaderProps> = ({
                 </h1>
                 <span className="text-xs sm:text-sm font-semibold text-slate-200 tracking-tight">
                   Healthcare Research & Clinical Intelligence Tool
-                </span>
-              </div>
-              <div className="flex items-center space-x-2 mt-0.5">
-                <span className="text-[11px] text-slate-400 font-mono tracking-wider flex items-center space-x-1.5">
-                  <span>NCBI PubMed</span>
-                  <span className="text-slate-600">·</span>
-                  <span>ClinicalTrials.gov</span>
-                  <span className="text-slate-600">·</span>
-                  <span>Europe PMC</span>
                 </span>
               </div>
             </div>
@@ -117,36 +101,6 @@ export const Header: React.FC<HeaderProps> = ({
                 <RefreshCw className={`w-3.5 h-3.5 text-sky-400 ${isScraping ? 'animate-spin' : ''}`} />
                 <span>Refresh Data</span>
               </button>
-            )}
-
-            {/* Export Dataset Dropdown */}
-            {hasData && (
-              <div className="relative group">
-                <button
-                  className="inline-flex items-center space-x-2 px-3.5 py-2 rounded-xl border border-slate-700/80 bg-slate-900/90 hover:bg-slate-800 text-white text-xs font-semibold transition-all shadow-sm cursor-pointer"
-                  title="Export scraped clinical records"
-                >
-                  <Download className="w-3.5 h-3.5 text-sky-400" />
-                  <span>Export Records</span>
-                  <ChevronDown className="w-3.5 h-3.5 text-slate-400 group-hover:rotate-180 transition-transform duration-150" />
-                </button>
-                <div className="absolute right-0 mt-1.5 w-48 bg-slate-900/95 backdrop-blur-md border border-slate-700/90 rounded-xl shadow-xl py-1 hidden group-hover:block z-50 animate-in fade-in duration-100">
-                  <button
-                    onClick={() => onExportData('json')}
-                    className="w-full text-left px-3.5 py-2 text-xs text-slate-200 hover:text-white hover:bg-slate-800 font-mono transition-colors cursor-pointer flex items-center justify-between"
-                  >
-                    <span>JSON Dataset</span>
-                    <span className="text-[10px] text-slate-400">Structured</span>
-                  </button>
-                  <button
-                    onClick={() => onExportData('csv')}
-                    className="w-full text-left px-3.5 py-2 text-xs text-slate-200 hover:text-white hover:bg-slate-800 font-mono transition-colors cursor-pointer flex items-center justify-between"
-                  >
-                    <span>CSV Spreadsheet</span>
-                    <span className="text-[10px] text-slate-400">Trials & Studies</span>
-                  </button>
-                </div>
-              </div>
             )}
           </div>
         </div>

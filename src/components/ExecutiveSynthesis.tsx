@@ -76,6 +76,10 @@ export const ExecutiveSynthesis: React.FC<ExecutiveSynthesisProps> = ({
   const trials = data.verified_studies.clinical_trials || [];
   const literature = data.verified_studies.pubmed_literature || [];
   const preprints = data.verified_studies.europe_pmc_preprints || [];
+  const openAlex = data.verified_studies.openalex_literature || [];
+  const fdaRecords = data.verified_studies.fda_regulatory || [];
+  const molecularProfiles = data.verified_studies.molecular_profiles || [];
+  const nihGrants = data.verified_studies.nih_grants || [];
 
   const handleRowClick = (item: any) => {
     if (onOpenDetailModal && item) {
@@ -138,25 +142,80 @@ export const ExecutiveSynthesis: React.FC<ExecutiveSynthesisProps> = ({
 
   const scrapeFreshness = formatTimestamp(data.timestamp);
 
-  // Compile individual verified research insights directly from the scraped items
+  // Compile individual verified research insights directly from the scraped items across all 9 repositories
   const researchInsightItems = [
-    ...trials.slice(0, 5).map((t) => ({
-      key: `trial-${t.id}`,
-      type: 'Clinical Trial',
-      id: t.id,
-      title: t.title,
-      sourceBadge: `ClinicalTrials.gov · ${t.id}`,
-      phase: t.phase || 'Interventional Protocol',
-      sponsor: t.sponsor,
-      sponsorClass: t.is_commercial_industry ? 'Industry Biopharma' : 'Academic / Hospital',
-      therapeuticArea: t.therapeutic_area || dominantArea,
-      moleculeProduct: t.molecule_or_product || (t.interventions && t.interventions[0] ? t.interventions[0].replace(/^(Drug|Biological|Other):\s*/i, '') : 'Clinical Candidate'),
-      highlightLabel: t.primary_endpoints && t.primary_endpoints.length > 0 ? 'Primary Endpoint' : 'Study Protocol',
-      highlightText: t.primary_endpoints && t.primary_endpoints[0] ? t.primary_endpoints[0] : (t.summary ? (t.summary.length > 170 ? t.summary.slice(0, 170) + '...' : t.summary) : undefined),
-      url: t.url,
-      rawItem: t
+    ...fdaRecords.slice(0, 2).map((f) => ({
+      key: `fda-${f.id}`,
+      type: 'FDA Regulatory & FAERS Safety',
+      id: f.application_number || f.id,
+      title: f.title,
+      sourceBadge: `openFDA · ${f.application_number}`,
+      phase: f.has_boxed_warning ? 'Approved · Boxed Warning' : `Approved ${f.approval_date}`,
+      sponsor: f.sponsor,
+      sponsorClass: f.sponsor,
+      therapeuticArea: f.therapeutic_area || dominantArea,
+      moleculeProduct: f.generic_name || f.brand_name,
+      highlightLabel: f.faers_top_reactions.length > 0 ? 'FAERS Top Reactions' : 'FDA Labeled Indication',
+      highlightText: f.faers_top_reactions.length > 0
+        ? f.faers_top_reactions.slice(0, 4).map((e) => `${e.term} (${e.count.toLocaleString()})`).join(' · ')
+        : (f.indications_excerpt ? f.indications_excerpt.slice(0, 175) : undefined),
+      url: f.url,
+      rawItem: f
     })),
-    ...literature.slice(0, 5).map((l) => ({
+    ...molecularProfiles.slice(0, 1).map((m) => ({
+      key: `mol-${m.id}`,
+      type: 'Molecular Mechanism & Chemistry',
+      id: m.chembl_id || m.id,
+      title: m.title,
+      sourceBadge: m.pubchem_cid ? `ChEMBL + PubChem · ${m.id}` : `ChEMBL · ${m.id}`,
+      phase: m.max_phase !== null ? `Max Phase ${m.max_phase}` : m.molecule_type,
+      sponsor: m.molecular_formula ? `${m.molecular_formula}${m.molecular_weight ? ` · MW ${m.molecular_weight}` : ''}` : m.molecule_type,
+      sponsorClass: m.molecule_type,
+      therapeuticArea: m.therapeutic_area || dominantArea,
+      moleculeProduct: m.name,
+      highlightLabel: m.mechanisms.length > 0 ? 'Verified Mechanism (ChEMBL)' : 'Pharmacology Profile',
+      highlightText: m.mechanisms.length > 0
+        ? m.mechanisms.map((mc) => `${mc.action_type}: ${mc.mechanism_of_action}`).join(' · ')
+        : (m.description ? m.description.slice(0, 175) : undefined),
+      url: m.url,
+      rawItem: m
+    })),
+    ...trials.slice(0, 4).map((t) => {
+      const isIsrctn = String(t.id || '').toUpperCase().startsWith('ISRCTN');
+      return {
+        key: `trial-${t.id}`,
+        type: isIsrctn ? 'ISRCTN International Trial' : 'Clinical Trial',
+        id: t.id,
+        title: t.title,
+        sourceBadge: `${isIsrctn ? 'ISRCTN' : 'ClinicalTrials.gov'} · ${t.id}`,
+        phase: t.phase || 'Interventional Protocol',
+        sponsor: t.sponsor,
+        sponsorClass: t.is_commercial_industry ? 'Industry Biopharma' : 'Academic / Hospital',
+        therapeuticArea: t.therapeutic_area || dominantArea,
+        moleculeProduct: t.molecule_or_product || (t.interventions && t.interventions[0] ? t.interventions[0].replace(/^(Drug|Biological|Other):\s*/i, '') : 'Clinical Candidate'),
+        highlightLabel: t.primary_endpoints && t.primary_endpoints.length > 0 ? 'Primary Endpoint' : 'Study Protocol',
+        highlightText: t.primary_endpoints && t.primary_endpoints[0] ? t.primary_endpoints[0] : (t.summary ? (t.summary.length > 170 ? t.summary.slice(0, 170) + '...' : t.summary) : undefined),
+        url: t.url,
+        rawItem: t
+      };
+    }),
+    ...openAlex.slice(0, 3).map((o) => ({
+      key: `oax-${o.id}`,
+      type: 'OpenAlex High-Impact Literature',
+      id: o.id,
+      title: o.title,
+      sourceBadge: `OpenAlex · ${o.citations.toLocaleString()} citations`,
+      phase: `${o.journal} (${o.pub_year})`,
+      sponsor: o.authors,
+      sponsorClass: o.journal,
+      therapeuticArea: o.therapeutic_area || dominantArea,
+      moleculeProduct: o.molecule_or_product || 'Biomedical Publication',
+      highlightLabel: 'Abstract / Finding',
+      highlightText: o.abstract ? (o.abstract.length > 170 ? o.abstract.slice(0, 170) + '...' : o.abstract) : undefined,
+      url: o.url,
+      rawItem: o
+    })),
+    ...literature.slice(0, 4).map((l) => ({
       key: `pub-${l.pmid}`,
       type: 'Peer-Reviewed Study',
       id: `PMID:${l.pmid}`,
@@ -177,16 +236,32 @@ export const ExecutiveSynthesis: React.FC<ExecutiveSynthesisProps> = ({
       type: p.source_type,
       id: p.id,
       title: p.title,
-      sourceBadge: `Europe PMC · ${p.id}`,
+      sourceBadge: `${p.source_type.includes('medRxiv') ? 'medRxiv' : p.source_type.includes('bioRxiv') ? 'bioRxiv' : 'Europe PMC'} · ${p.id}`,
       phase: p.journal,
       sponsor: p.authors,
       sponsorClass: p.journal,
       therapeuticArea: p.therapeutic_area || dominantArea,
       moleculeProduct: p.molecule_or_product || 'Biomedical Investigation',
-      highlightLabel: 'Preprint Summary',
+      highlightLabel: 'Preprint / Open Access Summary',
       highlightText: p.abstract ? (p.abstract.length > 170 ? p.abstract.slice(0, 170) + '...' : p.abstract) : undefined,
       url: p.url,
       rawItem: p
+    })),
+    ...nihGrants.slice(0, 2).map((g) => ({
+      key: `nih-${g.id}`,
+      type: 'NIH RePORTER Funded Grant',
+      id: g.id,
+      title: g.title,
+      sourceBadge: `NIH RePORTER · ${g.nih_institute}${g.fiscal_year ? ` FY${g.fiscal_year}` : ''}`,
+      phase: g.award_amount ? `$${g.award_amount.toLocaleString()} Award` : g.nih_institute,
+      sponsor: g.organization,
+      sponsorClass: `${g.principal_investigators} · ${g.organization}`,
+      therapeuticArea: g.therapeutic_area || dominantArea,
+      moleculeProduct: g.molecule_or_product || 'NIH Funded Pipeline',
+      highlightLabel: 'NIH Grant Abstract',
+      highlightText: g.abstract ? (g.abstract.length > 170 ? g.abstract.slice(0, 170) + '...' : g.abstract) : undefined,
+      url: g.url,
+      rawItem: g
     }))
   ];
 
@@ -216,7 +291,10 @@ export const ExecutiveSynthesis: React.FC<ExecutiveSynthesisProps> = ({
               </span>
             </div>
             <p className="text-[11px] text-slate-500 mt-0.5">
-              Clinical evidence retrieved on <span className="font-medium text-slate-700">{scrapeFreshness.fullTimestamp || scrapeFreshness.formattedDate}</span> from open biomedical repositories
+              Clinical evidence retrieved on <span className="font-medium text-slate-700">{scrapeFreshness.fullTimestamp || scrapeFreshness.formattedDate}</span>
+              {data.active_sources && data.active_sources.length > 0
+                ? ` from ${data.active_sources.join(' · ')}`
+                : ' from open biomedical repositories'}
             </p>
           </div>
         </div>
@@ -236,36 +314,36 @@ export const ExecutiveSynthesis: React.FC<ExecutiveSynthesisProps> = ({
             <FileText className="w-3.5 h-3.5 text-blue-600" />
           </div>
           <div className="text-2xl font-bold text-slate-900 font-mono tracking-tight">
-            {metrics?.summary_counts?.total_studies_scraped ?? (trials.length + literature.length)}
+            {metrics?.summary_counts?.total_studies_scraped ?? (trials.length + literature.length + preprints.length + openAlex.length + fdaRecords.length + molecularProfiles.length + nihGrants.length)}
           </div>
           <div className="text-[10px] text-slate-400 mt-0.5 truncate">
-            {metrics?.summary_counts?.pubmed_papers ?? literature.length} PubMed · {metrics?.summary_counts?.clinical_trials ?? trials.length} Trials
+            {literature.length + openAlex.length + preprints.length} Papers · {trials.length} Trials · {fdaRecords.length + molecularProfiles.length + nihGrants.length} Reg/Grants
           </div>
         </div>
 
         <div className="bg-white/90 backdrop-blur-sm p-3.5 rounded-xl border border-slate-200/70 shadow-2xs">
           <div className="flex items-center justify-between text-slate-400 mb-1">
-            <span className="text-[11px] font-medium text-slate-500">Phase 3 Pivotal</span>
+            <span className="text-[11px] font-medium text-slate-500">Phase 3 & FDA</span>
             <Award className="w-3.5 h-3.5 text-indigo-600" />
           </div>
           <div className="text-2xl font-bold text-slate-900 font-mono tracking-tight">
             {metrics?.phase_distribution?.['Phase 3'] ?? trials.filter((t: any) => (t.phase || '').includes('3')).length}
           </div>
-          <div className="text-[10px] text-indigo-600 font-medium mt-0.5">
-            Pivotal Registrations
+          <div className="text-[10px] text-indigo-600 font-medium mt-0.5 truncate">
+            {fdaRecords.length > 0 ? `${fdaRecords.length} openFDA Approval${fdaRecords.length > 1 ? 's' : ''}` : 'Pivotal Registrations'}
           </div>
         </div>
 
         <div className="bg-white/90 backdrop-blur-sm p-3.5 rounded-xl border border-slate-200/70 shadow-2xs">
           <div className="flex items-center justify-between text-slate-400 mb-1">
-            <span className="text-[11px] font-medium text-slate-500">Industry Sponsors</span>
+            <span className="text-[11px] font-medium text-slate-500">Industry / NIH</span>
             <Building2 className="w-3.5 h-3.5 text-emerald-600" />
           </div>
           <div className="text-2xl font-bold text-slate-900 font-mono tracking-tight">
             {metrics?.sponsor_breakdown?.['Industry / Biopharma'] ?? trials.filter((t: any) => t.is_commercial_industry).length}
           </div>
           <div className="text-[10px] text-emerald-600 font-medium mt-0.5 truncate">
-            Commercial Biopharma
+            {nihGrants.length > 0 ? `${nihGrants.length} NIH RePORTER Grants` : 'Commercial Biopharma'}
           </div>
         </div>
 
@@ -277,7 +355,7 @@ export const ExecutiveSynthesis: React.FC<ExecutiveSynthesisProps> = ({
           <div className="text-2xl font-bold text-slate-900 font-mono tracking-tight truncate">
             {(metrics?.summary_counts?.total_patients_enrolled ?? 0) > 0
               ? (metrics?.summary_counts?.total_patients_enrolled ?? 0).toLocaleString()
-              : 'Indexed'}
+              : 'Not reported'}
           </div>
           <div className="text-[10px] text-amber-600 font-medium mt-0.5 truncate">
             {metrics?.summary_counts?.actively_recruiting_trials ?? trials.filter((t: any) => (t.status || '').toUpperCase().includes('RECRUITING')).length} Recruiting Trials

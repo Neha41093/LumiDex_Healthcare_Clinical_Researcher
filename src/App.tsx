@@ -19,6 +19,7 @@ import { ExecutiveSynthesis } from './components/ExecutiveSynthesis';
 import { VerifiedStudiesView } from './components/VerifiedStudiesView';
 import { ClinicalTrialsView } from './components/ClinicalTrialsView';
 import { DatasetsView } from './components/DatasetsView';
+import { ExtendedRepositoriesView } from './components/ExtendedRepositoriesView';
 import { StudyDetailModal } from './components/StudyDetailModal';
 import { ClinicalAssistant } from './components/ClinicalAssistant';
 import { ScraperResponse } from './types';
@@ -29,7 +30,7 @@ export default function App() {
   const [source, setSource] = useState<string>('all');
   const [limit, setLimit] = useState<number>(8);
   const [activeTab, setActiveTab] = useState<'insights' | 'records'>('insights');
-  const [recordFilter, setRecordFilter] = useState<'all' | 'trials' | 'literature' | 'datasets'>('all');
+  const [recordFilter, setRecordFilter] = useState<'all' | 'trials' | 'literature' | 'regulatory' | 'grants' | 'datasets'>('all');
   
   // Initialize directly with verified benchmark repository: NO auto-refresh or background polling
   const [scrapeData, setScrapeData] = useState<ScraperResponse | null>(() => 
@@ -61,7 +62,7 @@ export default function App() {
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
           const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 15000);
+          const timeoutId = setTimeout(() => controller.abort(), 20000);
 
           const response = await fetch('/api/python/scrape', {
             method: 'POST',
@@ -111,42 +112,16 @@ export default function App() {
     }
   }, [query, source, limit]);
 
-  const handleExportData = (format: 'json' | 'csv') => {
-    if (!scrapeData) return;
-
-    if (format === 'json') {
-      const blob = new Blob([JSON.stringify(scrapeData, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `lumidex_${query.replace(/\s+/g, '_')}_data.json`;
-      a.click();
-      URL.revokeObjectURL(url);
-    } else {
-      // CSV export
-      const rows: string[] = ['"Type","ID","Title","Phase_or_Journal","Sponsor_or_Authors","URL"'];
-      
-      (scrapeData.verified_studies.pubmed_literature || []).forEach((p) => {
-        rows.push(`"PubMed","${p.pmid}","${p.title.replace(/"/g, '""')}","${p.journal.replace(/"/g, '""')}","${p.authors.replace(/"/g, '""')}","${p.url}"`);
-      });
-
-      (scrapeData.verified_studies.clinical_trials || []).forEach((t) => {
-        rows.push(`"ClinicalTrial","${t.id}","${t.title.replace(/"/g, '""')}","${t.phase}","${t.sponsor.replace(/"/g, '""')}","${t.url}"`);
-      });
-
-      const blob = new Blob([rows.join('\n')], { type: 'text/csv' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `lumidex_${query.replace(/\s+/g, '_')}_studies.csv`;
-      a.click();
-      URL.revokeObjectURL(url);
-    }
-  };
-
   const pubmedCount = scrapeData?.verified_studies?.pubmed_literature?.length || 0;
+  const openAlexCount = scrapeData?.verified_studies?.openalex_literature?.length || 0;
+  const epmcCount = scrapeData?.verified_studies?.europe_pmc_preprints?.length || 0;
+  const literatureTotalCount = pubmedCount + openAlexCount + epmcCount;
   const trialsCount = scrapeData?.verified_studies?.clinical_trials?.length || 0;
-  const totalRecordsCount = pubmedCount + trialsCount + (scrapeData?.verified_studies?.europe_pmc_preprints?.length || 0);
+  const fdaCount = scrapeData?.verified_studies?.fda_regulatory?.length || 0;
+  const molCount = scrapeData?.verified_studies?.molecular_profiles?.length || 0;
+  const regMolCount = fdaCount + molCount;
+  const nihGrantsCount = scrapeData?.verified_studies?.nih_grants?.length || 0;
+  const totalRecordsCount = literatureTotalCount + trialsCount + regMolCount + nihGrantsCount;
   const datasetsCount = scrapeData?.healthcare_datasets?.length || 0;
 
   return (
@@ -219,7 +194,6 @@ export default function App() {
 
       {/* Top Application Header */}
       <Header
-        onExportData={handleExportData}
         hasData={!!scrapeData}
         isScraping={isLoading}
         onRefreshScrape={() => executeScrape()}
@@ -313,8 +287,8 @@ export default function App() {
           <div className="p-3.5 rounded-xl bg-blue-50/95 border border-blue-200/90 text-blue-900 text-xs flex items-center space-x-3 shadow-2xs animate-pulse">
             <RefreshCw className="w-4 h-4 text-blue-600 animate-spin shrink-0" />
             <div className="flex-1">
-              <span className="font-semibold text-blue-950">Querying NCBI PubMed, ClinicalTrials.gov & Europe PMC for "{query}"...</span>
-              <span className="text-blue-700 ml-1.5 hidden sm:inline">Retrieving clinical trial records, literature, and evidence hierarchies.</span>
+              <span className="font-semibold text-blue-950">Querying 9 Open Biomedical Repositories for "{query}"...</span>
+              <span className="text-blue-700 ml-1.5 hidden sm:inline">PubMed, ClinicalTrials.gov, ISRCTN, Europe PMC, medRxiv/bioRxiv, OpenAlex, openFDA, ChEMBL/PubChem & NIH RePORTER.</span>
             </div>
           </div>
         )}
@@ -328,7 +302,7 @@ export default function App() {
                 Querying Biomedical Repositories in Real Time...
               </h3>
               <p className="text-xs text-slate-500 max-w-md mx-auto">
-                Retrieving clinical evidence from NCBI PubMed, ClinicalTrials.gov, and Europe PMC for "{query}"
+                Retrieving verified clinical, regulatory, molecular, and grant data for "{query}"
               </p>
             </div>
           </div>
@@ -357,12 +331,14 @@ export default function App() {
               <div className="space-y-4">
                 {/* Clean Sub-filter Buttons */}
                 <div className="flex flex-wrap items-center justify-between gap-2 bg-white/80 backdrop-blur-md p-1.5 rounded-xl border border-slate-200/80 shadow-2xs">
-                  <div className="flex items-center space-x-1">
+                  <div className="flex flex-wrap items-center gap-1">
                     {[
                       { id: 'all' as const, label: 'All Records', count: totalRecordsCount },
-                      { id: 'trials' as const, label: 'Clinical Trials (CT.gov)', count: trialsCount },
-                      { id: 'literature' as const, label: 'PubMed Literature', count: pubmedCount },
-                      { id: 'datasets' as const, label: 'Healthcare Datasets', count: datasetsCount },
+                      { id: 'trials' as const, label: 'Trials (CT.gov & ISRCTN)', count: trialsCount },
+                      { id: 'literature' as const, label: 'Literature & Preprints', count: literatureTotalCount },
+                      { id: 'regulatory' as const, label: 'openFDA & ChEMBL', count: regMolCount },
+                      { id: 'grants' as const, label: 'NIH RePORTER', count: nihGrantsCount },
+                      { id: 'datasets' as const, label: 'Reference Datasets', count: datasetsCount },
                     ].map((btn) => (
                       <button
                         key={btn.id}
@@ -379,8 +355,8 @@ export default function App() {
                     ))}
                   </div>
 
-                  <span className="text-[11px] text-slate-400 pr-2 hidden sm:inline">
-                    Click any record to inspect full protocol
+                  <span className="text-[11px] text-slate-400 pr-2 hidden lg:inline">
+                    Click any record to inspect full dossier
                   </span>
                 </div>
 
@@ -396,6 +372,27 @@ export default function App() {
                   <VerifiedStudiesView
                     pubmedStudies={scrapeData.verified_studies.pubmed_literature || []}
                     europePmcStudies={scrapeData.verified_studies.europe_pmc_preprints || []}
+                    openAlexStudies={scrapeData.verified_studies.openalex_literature || []}
+                    onOpenDetailModal={setDetailModalItem}
+                  />
+                )}
+
+                {recordFilter === 'regulatory' && (
+                  <ExtendedRepositoriesView
+                    fdaRecords={scrapeData.verified_studies.fda_regulatory || []}
+                    molecularProfiles={scrapeData.verified_studies.molecular_profiles || []}
+                    nihGrants={[]}
+                    mode="regulatory_molecules"
+                    onOpenDetailModal={setDetailModalItem}
+                  />
+                )}
+
+                {recordFilter === 'grants' && (
+                  <ExtendedRepositoriesView
+                    fdaRecords={[]}
+                    molecularProfiles={[]}
+                    nihGrants={scrapeData.verified_studies.nih_grants || []}
+                    mode="nih_grants"
                     onOpenDetailModal={setDetailModalItem}
                   />
                 )}
@@ -409,6 +406,15 @@ export default function App() {
 
                 {recordFilter === 'all' && (
                   <div className="space-y-6">
+                    {(regMolCount > 0 || nihGrantsCount > 0) && (
+                      <ExtendedRepositoriesView
+                        fdaRecords={scrapeData.verified_studies.fda_regulatory || []}
+                        molecularProfiles={scrapeData.verified_studies.molecular_profiles || []}
+                        nihGrants={scrapeData.verified_studies.nih_grants || []}
+                        mode="all"
+                        onOpenDetailModal={setDetailModalItem}
+                      />
+                    )}
                     <ClinicalTrialsView
                       trials={scrapeData.verified_studies.clinical_trials || []}
                       onOpenDetailModal={setDetailModalItem}
@@ -416,6 +422,7 @@ export default function App() {
                     <VerifiedStudiesView
                       pubmedStudies={scrapeData.verified_studies.pubmed_literature || []}
                       europePmcStudies={scrapeData.verified_studies.europe_pmc_preprints || []}
+                      openAlexStudies={scrapeData.verified_studies.openalex_literature || []}
                       onOpenDetailModal={setDetailModalItem}
                     />
                     <DatasetsView
@@ -431,19 +438,27 @@ export default function App() {
       </main>
 
       {/* Minimalist Modern Footer */}
-      <footer className="border-t border-slate-200/80 bg-white/70 backdrop-blur-sm py-4 mt-10 text-center text-xs text-slate-500">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-2">
-          <div className="flex items-center space-x-2">
-            <span className="font-semibold text-slate-700">LumiDex</span>
-            <span>·</span>
-            <span className="text-slate-400">Healthcare Research and Clinical Intelligence Tool</span>
-          </div>
-          <div className="flex items-center space-x-3 text-[11px] text-slate-400">
-            <span>NCBI PubMed (NLM/NIH)</span>
+      <footer className="border-t border-slate-200/80 bg-white/70 backdrop-blur-sm py-4 mt-10 text-left text-xs text-slate-500">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+          <div className="flex flex-wrap items-center justify-start gap-x-2 gap-y-1 text-[11px] text-slate-400">
+            <span className="font-medium text-slate-500">Sources:</span>
+            <span>PubMed</span>
             <span>·</span>
             <span>ClinicalTrials.gov</span>
             <span>·</span>
+            <span>ISRCTN</span>
+            <span>·</span>
             <span>Europe PMC</span>
+            <span>·</span>
+            <span>medRxiv/bioRxiv</span>
+            <span>·</span>
+            <span>OpenAlex</span>
+            <span>·</span>
+            <span>openFDA</span>
+            <span>·</span>
+            <span>ChEMBL/PubChem</span>
+            <span>·</span>
+            <span>NIH RePORTER</span>
           </div>
         </div>
       </footer>

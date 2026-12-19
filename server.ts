@@ -20,7 +20,7 @@ const app = express();
 app.use(express.json({ limit: '10mb' }));
 
 // Primary Gemini model for clinical synthesis and conversational intelligence
-const GEMINI_MODEL = 'gemini-4-hydrogen';
+const GEMINI_MODEL = 'gemini-helium';
 
 // Initialize Gemini SDK with recommended server headers
 let aiClient: GoogleGenAI | null = null;
@@ -50,19 +50,21 @@ const queryDataCache = new Map<string, any>();
 app.post('/api/python/scrape', async (req, res) => {
   const { query = 'GLP-1 semaglutide', therapeuticArea = 'all', source = 'all', limit = 8 } = req.body;
   const normalizedQuery = String(query).toLowerCase().trim();
+  const normalizedSource = String(source || 'all').toLowerCase().trim();
+  const normalizedArea = String(therapeuticArea || 'all').toLowerCase().trim();
+  const cacheKey = `${normalizedQuery}::${normalizedSource}::${normalizedArea}`;
 
-  // 1. Instant cache hit
-  if (queryDataCache.has(normalizedQuery)) {
-    return res.json(queryDataCache.get(normalizedQuery));
+  // 1. Instant cache hit (scoped to exact query + source + therapeuticArea)
+  if (queryDataCache.has(cacheKey)) {
+    return res.json(queryDataCache.get(cacheKey));
   }
 
-  // 2. High-speed, zero-dependency Native Parallel Scraper (runs in ~1.2s via HTTPS)
-  // Queries ClinicalTrials.gov API v2, NCBI PubMed, and Europe PMC concurrently
-  // Zero python3 subprocess dependency — guaranteed to work in any Cloud Run container
+  // 2. High-speed, zero-dependency Native Parallel Scraper
+  // Queries all 9 live open biomedical repositories concurrently
   try {
     const liveData = await runNativeBiomedicalScraper(query, therapeuticArea, source, limit);
-    if (liveData && liveData.metrics && (liveData.metrics.summary_counts?.total_studies_scraped || 0) > 0) {
-      queryDataCache.set(normalizedQuery, liveData);
+    if (liveData && liveData.metrics && ((liveData.metrics.summary_counts?.total_studies_scraped || 0) > 0 || normalizedSource !== 'all')) {
+      queryDataCache.set(cacheKey, liveData);
       return res.json(liveData);
     }
   } catch (err: any) {
@@ -73,7 +75,7 @@ app.post('/api/python/scrape', async (req, res) => {
   const scriptPath = path.resolve(process.cwd(), 'python', 'scraper_cli.py');
   if (!fs.existsSync(scriptPath)) {
     const fallbackData = buildFallbackScraperResponse(query, therapeuticArea, limit, source);
-    queryDataCache.set(normalizedQuery, fallbackData);
+    queryDataCache.set(cacheKey, fallbackData);
     return res.json(fallbackData);
   }
 
@@ -99,8 +101,8 @@ app.post('/api/python/scrape', async (req, res) => {
       hasResponded = true;
       clearTimeout(timer);
       console.warn(`Python spawn notice (${err.message}). Serving verified repository.`);
-      const fallbackData = buildFallbackScraperResponse(query, therapeuticArea, limit);
-      queryDataCache.set(normalizedQuery, fallbackData);
+      const fallbackData = buildFallbackScraperResponse(query, therapeuticArea, limit, source);
+      queryDataCache.set(cacheKey, fallbackData);
       return res.json(fallbackData);
     });
 
@@ -120,8 +122,8 @@ app.post('/api/python/scrape', async (req, res) => {
         pyProcess.kill();
       } catch {}
       console.warn(`Python scraper timed out for "${query}". Serving verified repository.`);
-      const fallbackData = buildFallbackScraperResponse(query, therapeuticArea, limit);
-      queryDataCache.set(normalizedQuery, fallbackData);
+      const fallbackData = buildFallbackScraperResponse(query, therapeuticArea, limit, source);
+      queryDataCache.set(cacheKey, fallbackData);
       return res.json(fallbackData);
     }, 10000);
 
@@ -133,14 +135,14 @@ app.post('/api/python/scrape', async (req, res) => {
 
       if (code !== 0) {
         console.warn(`Python scraper returned non-zero code (${code}). Serving verified repository.`);
-        const fallbackData = buildFallbackScraperResponse(query, therapeuticArea, limit);
-        queryDataCache.set(normalizedQuery, fallbackData);
+        const fallbackData = buildFallbackScraperResponse(query, therapeuticArea, limit, source);
+        queryDataCache.set(cacheKey, fallbackData);
         return res.json(fallbackData);
       }
 
       try {
         const parsedData = JSON.parse(stdout);
-        queryDataCache.set(normalizedQuery, parsedData);
+        queryDataCache.set(cacheKey, parsedData);
         return res.json({
           ...parsedData,
           execution_meta: {
@@ -152,8 +154,8 @@ app.post('/api/python/scrape', async (req, res) => {
         });
       } catch (parseErr) {
         console.warn('Scraper output parse warning. Serving verified repository.');
-        const fallbackData = buildFallbackScraperResponse(query, therapeuticArea, limit);
-        queryDataCache.set(normalizedQuery, fallbackData);
+        const fallbackData = buildFallbackScraperResponse(query, therapeuticArea, limit, source);
+        queryDataCache.set(cacheKey, fallbackData);
         return res.json(fallbackData);
       }
     });
@@ -161,8 +163,8 @@ app.post('/api/python/scrape', async (req, res) => {
     if (!hasResponded) {
       hasResponded = true;
       console.warn('Spawn exception caught:', spawnErr?.message);
-      const fallbackData = buildFallbackScraperResponse(query, therapeuticArea, limit);
-      queryDataCache.set(normalizedQuery, fallbackData);
+      const fallbackData = buildFallbackScraperResponse(query, therapeuticArea, limit, source);
+      queryDataCache.set(cacheKey, fallbackData);
       return res.json(fallbackData);
     }
   }
@@ -275,8 +277,9 @@ app.post('/api/gemini/synthesize', async (req, res) => {
       });
     }
 
-    const trialsSample = (studyData?.verified_studies?.clinical_trials || []).slice(0, 5).map((t: any) => ({
-      nctId: t.id,
+    const trialsSample = (studyData?.verified_studies?.clinical_trials || []).slice(0, 6).map((t: any) => ({
+      id: t.id,
+      registry: t.source_type,
       title: t.title,
       phase: t.phase,
       status: t.status,
@@ -298,7 +301,60 @@ app.post('/api/gemini/synthesize', async (req, res) => {
       tier: l.evidence_hierarchy?.tier,
       therapeuticArea: l.therapeutic_area,
       moleculeOrProduct: l.molecule_or_product,
-      abstract: l.abstract?.slice(0, 280)
+      abstract: l.abstract?.slice(0, 260)
+    }));
+
+    const openAlexSample = (studyData?.verified_studies?.openalex_literature || []).slice(0, 4).map((o: any) => ({
+      id: o.id,
+      doi: o.doi,
+      title: o.title,
+      journal: o.journal,
+      pubYear: o.pub_year,
+      citations: o.citations,
+      isOpenAccess: o.is_open_access,
+      abstract: o.abstract?.slice(0, 220)
+    }));
+
+    const preprintsSample = (studyData?.verified_studies?.europe_pmc_preprints || []).slice(0, 4).map((p: any) => ({
+      id: p.id,
+      source: p.source_type,
+      title: p.title,
+      journal: p.journal,
+      pubYear: p.pub_year,
+      citations: p.citations
+    }));
+
+    const fdaSample = (studyData?.verified_studies?.fda_regulatory || []).slice(0, 4).map((f: any) => ({
+      applicationNumber: f.application_number,
+      brandName: f.brand_name,
+      genericName: f.generic_name,
+      sponsor: f.sponsor,
+      approvalDate: f.approval_date,
+      pharmClass: (f.pharm_class || []).slice(0, 2),
+      hasBoxedWarning: Boolean(f.has_boxed_warning),
+      indicationsSnippet: f.indications_excerpt?.slice(0, 220),
+      topFaersReactions: (f.faers_top_reactions || []).slice(0, 5)
+    }));
+
+    const molecularSample = (studyData?.verified_studies?.molecular_profiles || []).slice(0, 3).map((m: any) => ({
+      name: m.name,
+      chemblId: m.chembl_id,
+      pubchemCid: m.pubchem_cid,
+      moleculeType: m.molecule_type,
+      maxPhase: m.max_phase,
+      formula: m.molecular_formula,
+      molecularWeight: m.molecular_weight,
+      mechanisms: (m.mechanisms || []).slice(0, 3)
+    }));
+
+    const grantsSample = (studyData?.verified_studies?.nih_grants || []).slice(0, 4).map((g: any) => ({
+      projectNum: g.id,
+      title: g.title,
+      organization: g.organization,
+      principalInvestigators: g.principal_investigators,
+      nihInstitute: g.nih_institute,
+      fiscalYear: g.fiscal_year,
+      awardAmount: g.award_amount
     }));
 
     const datasetsSample = (studyData?.healthcare_datasets || []).slice(0, 3).map((d: any) => ({
@@ -309,13 +365,15 @@ app.post('/api/gemini/synthesize', async (req, res) => {
     }));
 
     const metrics = studyData?.metrics || {};
+    const counts = metrics.summary_counts || {};
+    const activeSources: string[] = studyData?.active_sources || [];
     const determinedArea = studyData?.therapeutic_area || therapeuticArea || 'Biomedical Science';
 
     const systemInstruction = `You are a Principal Medical Director and Senior Biopharma Commercial Strategist synthesizing actual scraped healthcare research data.
 
 STRICT FACTUAL GROUNDING RULES:
-1. ONLY reference medical conditions, molecules, investigational drugs, and endpoints that are EXPLICITLY present in the provided clinical trials or literature data.
-2. DO NOT invent, hallucinate, or assume any drug molecules (e.g., if the user searched GLP-1, do NOT mention DPP-4 or unrelated drugs unless explicitly present in the data).
+1. ONLY reference medical conditions, molecules, investigational drugs, FDA approvals, mechanisms, grants, and endpoints that are EXPLICITLY present in the provided scraped repository data.
+2. DO NOT invent, hallucinate, or assume any drug molecules, citation counts, award amounts, or adverse event frequencies not explicitly present in the data.
 3. DO NOT use generic oncology endpoints (such as OS/PFS) for non-cancer studies. Use ONLY the actual endpoints present in the trial records.
 4. DO NOT include boilerplate placeholder text or disclaimers.
 5. Produce a concise, publication-grade analytical briefing formatted with EXACTLY these markdown headers:
@@ -326,27 +384,28 @@ STRICT FACTUAL GROUNDING RULES:
 
     const prompt = `Synthesize the verified scraped healthcare research data for the query: "${query}".
 
-Data Scraped:
+Data Scraped Across Open Biomedical Repositories:
+- Active Contributing Sources: ${activeSources.length > 0 ? activeSources.join(', ') : 'NCBI PubMed, ClinicalTrials.gov, Europe PMC'}
 - Inferred Dominant Therapeutic Area: ${determinedArea}
-- Total Scraped Records: ${metrics.summary_counts?.total_studies_scraped || 0} (${metrics.summary_counts?.pubmed_papers || 0} PubMed articles, ${metrics.summary_counts?.clinical_trials || 0} ClinicalTrials.gov protocols)
+- Total Scraped Records: ${counts.total_studies_scraped || 0} (${counts.pubmed_papers || 0} PubMed, ${counts.clinical_trials || 0} Clinical Trials [${counts.isrctn_trials || 0} ISRCTN], ${counts.openalex_papers || 0} OpenAlex, ${counts.europe_pmc_preprints || 0} Europe PMC / Preprints [${counts.preprints_medrxiv_biorxiv || 0} medRxiv/bioRxiv], ${counts.fda_regulatory_records || 0} openFDA, ${counts.molecular_profiles || 0} ChEMBL/PubChem, ${counts.nih_grants || 0} NIH RePORTER)
 - Phase 3 Trials: ${metrics.phase_distribution?.['Phase 3'] || 0}
 - Industry vs Academic Sponsor Count: ${metrics.sponsor_breakdown?.['Industry / Biopharma'] || 0} Commercial / ${metrics.sponsor_breakdown?.['Academic / Hospital / NIH'] || 0} Academic
 - Commercial Pipeline Maturity: ${metrics.commercial_analytics?.maturity_index || 'N/A'}/100
 
-Verified Clinical Trials Sample:
+Verified Clinical Trials Sample (ClinicalTrials.gov & ISRCTN):
 ${JSON.stringify(trialsSample, null, 2)}
 
-Verified PubMed / Europe PMC Literature Sample:
+Verified PubMed Literature Sample:
 ${JSON.stringify(literatureSample, null, 2)}
 
-Matched Healthcare Datasets:
+${openAlexSample.length > 0 ? `Verified OpenAlex Scholarly Literature Sample:\n${JSON.stringify(openAlexSample, null, 2)}\n` : ''}${preprintsSample.length > 0 ? `Verified Europe PMC & medRxiv/bioRxiv Preprints Sample:\n${JSON.stringify(preprintsSample, null, 2)}\n` : ''}${fdaSample.length > 0 ? `Verified openFDA Approvals & FAERS Safety Sample:\n${JSON.stringify(fdaSample, null, 2)}\n` : ''}${molecularSample.length > 0 ? `Verified ChEMBL & PubChem Molecular Profiles Sample:\n${JSON.stringify(molecularSample, null, 2)}\n` : ''}${grantsSample.length > 0 ? `Verified NIH RePORTER Funded Grants Sample:\n${JSON.stringify(grantsSample, null, 2)}\n` : ''}Matched Healthcare Datasets:
 ${JSON.stringify(datasetsSample, null, 2)}
 
 Section guidance:
 - ### 1. Therapeutic Area: State the dominant therapeutic area (e.g. ${determinedArea}) and the specific clinical indications evaluated in the scraped records.
-- ### 2. Research Topic & Target Molecules: Specify the target clinical mechanism and the exact investigational drugs or regimens identified from the scraped protocols (mention each verified product or intervention).
-- ### 3. Verified Public Sources: Summarize the authoritative repositories contributing to this analysis (NCBI PubMed, ClinicalTrials.gov, Europe PMC, and matched datasets like SEER/MIMIC/openFDA) with record counts.
-- ### 4. Pivotal Endpoints & Clinical Protocol Findings: Summarize the verified primary outcome measures, trial phases, and investigator sponsorship directly extracted from the public record.`;
+- ### 2. Research Topic & Target Molecules: Specify the target clinical mechanism (citing ChEMBL/PubChem mechanisms or molecular properties when present), FDA regulatory status / FAERS safety highlights if openFDA records exist, and the exact investigational drugs or regimens identified from the scraped protocols.
+- ### 3. Verified Public Sources: Summarize ONLY the authoritative repositories that actually returned records in this query (from PubMed, ClinicalTrials.gov, ISRCTN, Europe PMC, medRxiv/bioRxiv, OpenAlex, openFDA, ChEMBL/PubChem, NIH RePORTER, and matched datasets) with exact verified record counts.
+- ### 4. Pivotal Endpoints & Clinical Protocol Findings: Summarize the verified primary outcome measures, trial phases, investigator sponsorship, and funded research directions directly extracted from the public record.`;
 
     // 35-second network timeout guard for grounded reasoning
     const timeoutPromise = new Promise<never>((_, reject) =>
@@ -388,32 +447,70 @@ Section guidance:
 
 function generateFallbackScientificSummary(query: string, therapeuticArea: string, studyData: any, lens: string): string {
   const metrics = studyData?.metrics || {};
+  const counts = metrics.summary_counts || {};
   const trials = studyData?.verified_studies?.clinical_trials || [];
   const lit = studyData?.verified_studies?.pubmed_literature || [];
+  const openAlex = studyData?.verified_studies?.openalex_literature || [];
+  const preprints = studyData?.verified_studies?.europe_pmc_preprints || [];
+  const fda = studyData?.verified_studies?.fda_regulatory || [];
+  const molecular = studyData?.verified_studies?.molecular_profiles || [];
+  const grants = studyData?.verified_studies?.nih_grants || [];
   const datasets = studyData?.healthcare_datasets || [];
 
-  // Determine dominant therapeutic area accurately from real records
   const domain = studyData?.therapeutic_area || (trials[0]?.therapeutic_area || lit[0]?.therapeutic_area || therapeuticArea || 'Biomedical Science');
 
-  // Extract actual unique verified molecules or interventions from the data
   const verifiedProducts = Array.from(new Set([
+    ...molecular.map((m: any) => m.name).filter(Boolean),
+    ...fda.map((f: any) => f.brand_name || f.generic_name).filter(Boolean),
     ...trials.map((t: any) => t.molecule_or_product).filter(Boolean),
     ...lit.map((l: any) => l.molecule_or_product).filter(Boolean)
-  ])).slice(0, 4);
+  ])).slice(0, 5);
 
-  // Extract actual unique conditions
+  const verifiedMechanisms = Array.from(new Set(
+    molecular.flatMap((m: any) => (m.mechanisms || []).map((mech: any) => mech.mechanism_of_action)).filter(Boolean)
+  )).slice(0, 3);
+
   const verifiedConditions = Array.from(new Set([
     ...trials.flatMap((t: any) => t.conditions || []).filter(Boolean),
     ...lit.flatMap((l: any) => (l.mesh_terms || []).slice(0, 2)).filter(Boolean)
   ])).slice(0, 4);
 
-  // Extract actual primary endpoints from trials
   const verifiedEndpoints = Array.from(new Set(
     trials.flatMap((t: any) => t.primary_endpoints || []).filter(Boolean)
   )).slice(0, 3);
 
   const topTrial = trials.length > 0 ? trials[0] : null;
-  const topLit = lit.length > 0 ? lit[0] : null;
+  const topLit = lit.length > 0 ? lit[0] : (openAlex.length > 0 ? openAlex[0] : null);
+  const topFda = fda.length > 0 ? fda[0] : null;
+
+  const sourceLines: string[] = [];
+  if ((counts.pubmed_papers || lit.length) > 0) {
+    sourceLines.push(`- **PubMed (NIH / NLM):** ${counts.pubmed_papers || lit.length} peer-reviewed studies indexed across MEDLINE.`);
+  }
+  if ((counts.clinical_trials || trials.length) > 0) {
+    const isrctnCount = counts.isrctn_trials || trials.filter((t: any) => String(t.id || '').startsWith('ISRCTN')).length;
+    const isrctnNote = isrctnCount > 0 ? `, including ${isrctnCount} ISRCTN international protocol${isrctnCount > 1 ? 's' : ''}` : '';
+    sourceLines.push(`- **ClinicalTrials.gov & ISRCTN:** ${counts.clinical_trials || trials.length} registered study protocols (${metrics.phase_distribution?.['Phase 3'] || 0} Phase 3 pivotal trials${isrctnNote}).`);
+  }
+  if ((counts.openalex_papers || openAlex.length) > 0) {
+    sourceLines.push(`- **OpenAlex:** ${counts.openalex_papers || openAlex.length} cited peer-reviewed articles with open-access metadata.`);
+  }
+  if ((counts.europe_pmc_preprints || preprints.length) > 0) {
+    const preCount = counts.preprints_medrxiv_biorxiv || 0;
+    sourceLines.push(`- **Europe PMC & Preprints:** ${counts.europe_pmc_preprints || preprints.length} records${preCount > 0 ? ` (${preCount} medRxiv/bioRxiv preprints)` : ''}.`);
+  }
+  if ((counts.fda_regulatory_records || fda.length) > 0) {
+    sourceLines.push(`- **openFDA (Drugs@FDA & FAERS):** ${counts.fda_regulatory_records || fda.length} verified FDA approval/label dossiers with post-market safety counts.`);
+  }
+  if ((counts.molecular_profiles || molecular.length) > 0) {
+    sourceLines.push(`- **ChEMBL & PubChem:** ${counts.molecular_profiles || molecular.length} validated molecular and mechanism-of-action profiles.`);
+  }
+  if ((counts.nih_grants || grants.length) > 0) {
+    sourceLines.push(`- **NIH RePORTER:** ${counts.nih_grants || grants.length} active federally funded biomedical grants.`);
+  }
+  if (datasets.length > 0) {
+    sourceLines.push(`- **Public Healthcare Datasets:** ${datasets.length} reference databases matched (${datasets.slice(0, 2).map((d: any) => d.name).join(', ')}).`);
+  }
 
   return `### 1. Therapeutic Area
 **Primary Domain:** ${domain}
@@ -422,30 +519,31 @@ function generateFallbackScientificSummary(query: string, therapeuticArea: strin
 ### 2. Research Topic & Target Molecules
 **Clinical Focus:** Research and development regarding "${query}".
 **Verified Investigational Products / Regimens:** ${verifiedProducts.length > 0 ? verifiedProducts.join(', ') : 'Investigational clinical protocols and observational cohorts'}.
+${verifiedMechanisms.length > 0 ? `**Validated Mechanisms of Action (ChEMBL):** ${verifiedMechanisms.join('; ')}.` : ''}
+${topFda ? `**FDA Regulatory Status (openFDA):** ${topFda.brand_name} (${topFda.application_number}${topFda.approval_date ? `, approved ${topFda.approval_date}` : ''}) — Sponsor: ${topFda.sponsor}.` : ''}
 
 ### 3. Verified Public Sources
-- **PubMed (NIH / NLM):** ${metrics.summary_counts?.pubmed_papers || 0} peer-reviewed studies indexed across MEDLINE.
-- **ClinicalTrials.gov:** ${metrics.summary_counts?.clinical_trials || 0} registered study protocols (${metrics.phase_distribution?.['Phase 3'] || 0} Phase 3 pivotal trials; ${metrics.phase_distribution?.['Phase 2'] || 0} Phase 2 trials).
-- **Public Healthcare Datasets:** ${datasets.length} reference databases matched (including ${datasets.slice(0, 2).map((d: any) => d.name).join(', ')}).
+${sourceLines.length > 0 ? sourceLines.join('\n') : '- Verified open biomedical repositories queried live.'}
 
 ### 4. Pivotal Endpoints & Clinical Protocol Findings
 ${verifiedEndpoints.length > 0 ? `- **Primary Endpoints Under Evaluation:** ${verifiedEndpoints.join('; ')}.` : '- **Primary Endpoints:** Refer to individual trial protocols below.'}
 ${topTrial ? `- **Lead Clinical Protocol:** ${topTrial.id} (${topTrial.phase || 'Clinical Study'}) sponsored by **${topTrial.sponsor}** (${topTrial.is_commercial_industry ? 'Commercial Industry' : 'Academic / Hospital'}).` : ''}
-${topLit ? `- **Benchmark Publication:** *${topLit.title}* (${topLit.journal}, ${topLit.pub_date || 'Recent'}).` : ''}`;
+${topLit ? `- **Benchmark Publication:** *${topLit.title}* (${topLit.journal}, ${topLit.pub_date || topLit.pub_year || 'Recent'}).` : ''}`;
 }
 
 async function getOrScrapeClinicalData(targetQuery: string, limit = 5): Promise<any> {
   const normalized = targetQuery.trim().toLowerCase();
   if (!normalized) return null;
-  if (queryDataCache.has(normalized)) {
-    return queryDataCache.get(normalized);
+  const cacheKey = `${normalized}::all::all`;
+  if (queryDataCache.has(cacheKey)) {
+    return queryDataCache.get(cacheKey);
   }
 
   // 1. Try high-concurrency native scraper first
   try {
     const live = await runNativeBiomedicalScraper(targetQuery, 'all', 'all', limit);
     if (live && live.metrics && (live.metrics.summary_counts?.total_studies_scraped || 0) > 0) {
-      queryDataCache.set(normalized, live);
+      queryDataCache.set(cacheKey, live);
       return live;
     }
   } catch {}
@@ -483,7 +581,7 @@ async function getOrScrapeClinicalData(targetQuery: string, limit = 5): Promise<
       if (code === 0) {
         try {
           const data = JSON.parse(stdout);
-          queryDataCache.set(normalized, data);
+          queryDataCache.set(cacheKey, data);
           return resolve(data);
         } catch {
           return resolve(null);
@@ -1456,7 +1554,7 @@ async function scrapePubMed(query: string, limit: number = 8): Promise<any[]> {
         abstract: `Peer-reviewed scientific study indexed in NCBI PubMed MEDLINE repository (${source}, ${pubDate}). Full clinical study findings and methodology accessible via official citation link.`,
         evidence_hierarchy: evidence,
         mesh_terms: [query, area],
-        total_domain_hits: totalCount || 1200,
+        total_domain_hits: totalCount,
         commercial_relevance: evidence.score >= 85 ? 'High' : (evidence.score >= 65 ? 'Moderate' : 'Translational'),
         data_provenance: 'NCBI PubMed MEDLINE (Curated Peer-Reviewed)',
         therapeutic_area: area,
@@ -1474,8 +1572,8 @@ async function scrapeEuropePMC(query: string, limit: number = 6): Promise<any[]>
     const encoded = encodeURIComponent(query);
     const url = `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encoded}&format=json&pageSize=${limit}&resultType=core`;
     const res = await fetch(url, {
-      headers: { 'User-Agent': 'HealthDexResearchScraper/2.0' },
-      signal: AbortSignal.timeout(4000)
+      headers: { 'User-Agent': 'LumiDexResearchEngine/2.0' },
+      signal: AbortSignal.timeout(7000)
     });
     if (!res.ok) return [];
     const data = await res.json();
@@ -1483,7 +1581,7 @@ async function scrapeEuropePMC(query: string, limit: number = 6): Promise<any[]>
     return items.map((it: any) => {
       const source = it.source || 'MED';
       const isPreprint = ['PPR', 'BIORXIV', 'MEDRXIV'].includes(source);
-      const title = (it.title || 'Biomedical Article').replace(/\.$/, '');
+      const title = String(it.title || 'Biomedical Article').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').replace(/\.$/, '').trim();
       const authorStr = it.authorString || 'Research Group';
       const pubYear = it.pubYear || 'Recent';
       const journal = it.journalTitle || (isPreprint ? 'Preprint Server' : 'Europe PMC Index');
@@ -1526,6 +1624,759 @@ async function scrapeEuropePMC(query: string, limit: number = 6): Promise<any[]>
   }
 }
 
+function decodeXmlEntities(text: string): string {
+  return text
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, num) => String.fromCharCode(Number(num)))
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractXmlTag(block: string, tagName: string): string {
+  const re = new RegExp(`<${tagName}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tagName}>`, 'i');
+  const m = block.match(re);
+  return m ? decodeXmlEntities(m[1]) : '';
+}
+
+function extractAllXmlTags(block: string, tagName: string): string[] {
+  const re = new RegExp(`<${tagName}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tagName}>`, 'gi');
+  const results: string[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(block)) !== null) {
+    const val = decodeXmlEntities(m[1]);
+    if (val) results.push(val);
+  }
+  return results;
+}
+
+const GENERIC_NON_DRUG_STOPWORDS = new Set([
+  'glp-1', 'glp1', 'car-t', 'cart', 'cancer', 'tumor', 'tumour', 'disease', 'syndrome',
+  'therapy', 'therapies', 'treatment', 'treatments', 'trial', 'trials', 'study', 'studies',
+  'clinical', 'patient', 'patients', 'phase', 'inhibitor', 'inhibitors', 'agonist', 'agonists',
+  'antagonist', 'antibody', 'antibodies', 'conjugate', 'conjugates', 'drug', 'drugs',
+  'vaccine', 'vaccines', 'oral', 'stage', 'type', 'diabetes', 'obesity', 'myeloma',
+  'lymphoma', 'leukemia', 'alzheimer', 'alzheimers', 'parkinson', 'heart', 'failure',
+  'breast', 'lung', 'prostate', 'cell', 'cells', 'gene', 'mrna', 'rna', 'dna', 'protein',
+  'receptor', 'receptors', 'kinase', 'immunotherapy', 'oncology', 'cardiology', 'neurology',
+  'autoimmune', 'inflammatory', 'chronic', 'acute', 'advanced', 'metastatic', 'refractory',
+  'relapsed', 'first-line', 'second-line', 'human', 'adults', 'pediatric', 'efficacy', 'safety',
+  'versus', 'with', 'from', 'for', 'and', 'the', 'plus', 'combination', 'monotherapy', 'her2',
+  'pd-1', 'pd-l1', 'bcma', 'cd19', 'egfr', 'kras', 'sglt2', 'il-17', 'il-23', 'jak', 'btk'
+]);
+
+const INN_DRUG_SUFFIX_RE = /(mab|nib|tide|lutide|gliflozin|statin|pril|sartan|olol|prazole|caine|cycline|mycin|vir|zole|xaban|parib|ciclib|tecan|cel|siran|sen|platin|rubicin|taxel|mustine|citabine|vudin|navir|previr|asvir|buvir|afil|gliptin|glitazone|lukast|setron|triptan|dipine|conazole|oxacin|bactam|penem|cillin|dronate|lukin|poetin|grastim|tropin|relin|vaptan|ciguat|pamide|fibrate|tadine|zodone|zepam|zolam|barbital|fentanil|codone|morphine|caine|metformin|aspirin|warfarin|heparin|insulin|ozempic|wegovy|mounjaro|zepbound|keytruda|opdivo|enhertu|carvykti|leqembi|dupixent|humira|skyrizi|rinvoq|eliquis|jardiance|farxiga|entresto)$/i;
+
+function extractCandidateDrugTerms(query: string): string[] {
+  const cleaned = query.replace(/[^\w\s-]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return [];
+
+  const candidates: string[] = [];
+  const words = cleaned.split(/\s+/).filter(Boolean);
+
+  // 1. Prioritize explicit INN / known brand-name tokens
+  for (const w of words) {
+    const low = w.toLowerCase();
+    if (low.length >= 4 && !GENERIC_NON_DRUG_STOPWORDS.has(low) && INN_DRUG_SUFFIX_RE.test(low)) {
+      if (!candidates.some((c) => c.toLowerCase() === low)) {
+        candidates.push(w);
+      }
+    }
+  }
+
+  // 2. If a two-word ADC / conjugate name (e.g., "trastuzumab deruxtecan"), put the full pair first
+  if (words.length === 2 && words.every((w) => w.length >= 4 && !GENERIC_NON_DRUG_STOPWORDS.has(w.toLowerCase()))) {
+    candidates.unshift(cleaned);
+  }
+
+  // 3. Single-word query that isn't a generic disease stopword
+  if (words.length === 1 && cleaned.length >= 3 && !GENERIC_NON_DRUG_STOPWORDS.has(cleaned.toLowerCase())) {
+    if (!candidates.some((c) => c.toLowerCase() === cleaned.toLowerCase())) {
+      candidates.push(cleaned);
+    }
+  }
+
+  // 4. Non-stopword tokens of length >= 5 as secondary candidates
+  for (const w of words) {
+    const low = w.toLowerCase();
+    if (low.length >= 5 && !GENERIC_NON_DRUG_STOPWORDS.has(low) && !candidates.some((c) => c.toLowerCase() === low)) {
+      candidates.push(w);
+    }
+  }
+
+  return candidates.slice(0, 3);
+}
+
+function reconstructOpenAlexAbstract(invertedIndex: Record<string, number[]> | null | undefined): string {
+  if (!invertedIndex || typeof invertedIndex !== 'object') return '';
+  const words: string[] = [];
+  for (const [word, positions] of Object.entries(invertedIndex)) {
+    if (!Array.isArray(positions)) continue;
+    for (const pos of positions) {
+      if (typeof pos === 'number' && pos >= 0 && pos < 1500) {
+        words[pos] = word;
+      }
+    }
+  }
+  return words.filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+}
+
+async function scrapeISRCTN(query: string, limit: number = 6): Promise<any[]> {
+  try {
+    const fetchLimit = Math.min(Math.max(limit * 3, 12), 20);
+    const encoded = encodeURIComponent(query);
+    const url = `https://www.isrctn.com/api/query/format/default?q=${encoded}&limit=${fetchLimit}`;
+    const res = await fetch(url, {
+      headers: { 'User-Agent': 'LumiDexResearchEngine/2.0', 'Accept': 'application/xml, text/xml' },
+      signal: AbortSignal.timeout(5500)
+    });
+    if (!res.ok) return [];
+    const xml = await res.text();
+    const blocks = xml.match(/<fullTrial>[\s\S]*?<\/fullTrial>/gi) || [];
+
+    // Extract core search tokens so we strictly validate relevance to the user query
+    const relevanceStopwords = new Set([
+      'the', 'and', 'for', 'with', 'from', 'that', 'this', 'disease', 'syndrome',
+      'trial', 'trials', 'study', 'studies', 'clinical', 'therapy', 'treatment', 'patients', 'patient'
+    ]);
+    const coreTokens = query
+      .toLowerCase()
+      .replace(/[^\w\s-]/g, ' ')
+      .split(/\s+/)
+      .map((w) => w.replace(/'s$/, ''))
+      .filter((w) => w.length >= 3 && !relevanceStopwords.has(w));
+
+    const now = Date.now();
+    const results: any[] = [];
+
+    for (const block of blocks) {
+      if (results.length >= limit) break;
+
+      const canonicalAttr = block.match(/publicIdentifierCanonical="(ISRCTN\d+)"/i)?.[1];
+      const rawNum = extractXmlTag(block, 'isrctn');
+      const isrctnId = canonicalAttr || (rawNum ? `ISRCTN${rawNum.replace(/^ISRCTN/i, '')}` : '');
+      const title = extractXmlTag(block, 'title');
+      if (!isrctnId || !/^ISRCTN\d+$/i.test(isrctnId) || !title) continue;
+
+      const scientificTitle = extractXmlTag(block, 'scientificTitle') || title;
+      const summary = extractXmlTag(block, 'plainEnglishSummary') || extractXmlTag(block, 'studyHypothesis') || '';
+      const primaryOutcome = extractXmlTag(block, 'primaryOutcome');
+      const studyDesign = extractXmlTag(block, 'primaryStudyDesign') || 'Interventional';
+      const secondaryDesign = extractXmlTag(block, 'secondaryStudyDesign');
+
+      // Conditions & Interventions
+      const condBlock = block.match(/<conditions>[\s\S]*?<\/conditions>/i)?.[0] || '';
+      const conditions = extractAllXmlTags(condBlock, 'description').slice(0, 3);
+      const diseaseClass = extractXmlTag(condBlock, 'diseaseClass1');
+      if (conditions.length === 0 && diseaseClass) conditions.push(diseaseClass);
+
+      const intBlock = block.match(/<interventions>[\s\S]*?<\/interventions>/i)?.[0] || '';
+      const intType = extractXmlTag(intBlock, 'interventionType');
+      const intDesc = extractXmlTag(intBlock, 'description');
+      const interventions: string[] = [];
+      if (intType) interventions.push(intType);
+      if (intDesc) interventions.push(intDesc.length > 140 ? intDesc.slice(0, 140) + '...' : intDesc);
+
+      // Strict relevance check: at least one core token must appear in title, scientific title, conditions, or interventions
+      if (coreTokens.length > 0) {
+        const coreHaystack = `${title} ${scientificTitle} ${conditions.join(' ')} ${intDesc}`.toLowerCase();
+        const isRelevant = coreTokens.some((tok) => coreHaystack.includes(tok));
+        if (!isRelevant) continue;
+      }
+
+      // Enrollment (strictly parsed integer — never fabricated)
+      const targetEnrollRaw = extractXmlTag(block, 'totalFinalEnrolment') || extractXmlTag(block, 'targetEnrolment');
+      const parsedEnroll = parseInt(targetEnrollRaw.replace(/[^\d]/g, ''), 10);
+      const enrollment = Number.isFinite(parsedEnroll) && parsedEnroll > 0 ? parsedEnroll : 0;
+
+      // Sponsor & commercial classification
+      const sponsorBlock = block.match(/<sponsor>[\s\S]*?<\/sponsor>/i)?.[0] || '';
+      const sponsorOrg = extractXmlTag(sponsorBlock, 'organisation') || 'ISRCTN Registered Sponsor';
+      const sponsorType = extractXmlTag(sponsorBlock, 'sponsorType');
+      const commercialStatus = extractXmlTag(sponsorBlock, 'commercialStatus');
+      const isIndustry = /industry|commercial/i.test(`${sponsorType} ${commercialStatus}`) && !/non-commercial/i.test(commercialStatus);
+
+      // Dates -> accurate status without guessing
+      const recruitStart = extractXmlTag(block, 'recruitmentStart');
+      const recruitEnd = extractXmlTag(block, 'recruitmentEnd');
+      const overallEnd = extractXmlTag(block, 'overallEndDate');
+      let status = 'REGISTERED';
+      const endTs = overallEnd ? Date.parse(overallEnd) : NaN;
+      const recEndTs = recruitEnd ? Date.parse(recruitEnd) : NaN;
+      const recStartTs = recruitStart ? Date.parse(recruitStart) : NaN;
+      if (!Number.isNaN(endTs) && endTs < now) {
+        status = 'COMPLETED';
+      } else if (!Number.isNaN(recStartTs) && recStartTs <= now && (Number.isNaN(recEndTs) || recEndTs >= now)) {
+        status = 'RECRUITING';
+      } else if (!Number.isNaN(recEndTs) && recEndTs < now && (Number.isNaN(endTs) || endTs >= now)) {
+        status = 'ACTIVE_NOT_RECRUITING';
+      }
+
+      const countries = extractAllXmlTags(block, 'country').slice(0, 4);
+      const phaseMatch = `${title} ${scientificTitle} ${secondaryDesign}`.match(/Phase\s*(I{1,3}V?|[1-4])/i);
+      const phaseStr = phaseMatch ? `Phase ${phaseMatch[1].replace(/^III$/i, '3').replace(/^II$/i, '2').replace(/^IV$/i, '4').replace(/^I$/i, '1')}` : studyDesign;
+
+      const area = classifyTherapeuticDomain(conditions, [], title, summary);
+      const mol = extractMoleculeOrProduct(interventions, [], title, summary, query);
+
+      results.push({
+        id: isrctnId.toUpperCase(),
+        source_type: 'ISRCTN International Trial',
+        title,
+        official_title: scientificTitle,
+        status,
+        phase: phaseStr,
+        phases_raw: [phaseStr],
+        sponsor: sponsorOrg,
+        sponsor_class: isIndustry ? 'INDUSTRY' : (sponsorType || 'ACADEMIC'),
+        is_commercial_industry: isIndustry,
+        enrollment,
+        conditions,
+        interventions: interventions.slice(0, 3),
+        primary_endpoints: primaryOutcome ? [primaryOutcome.length > 260 ? primaryOutcome.slice(0, 260) + '...' : primaryOutcome] : [],
+        summary: summary ? (summary.length > 900 ? summary.slice(0, 900) + '...' : summary) : `Registered international clinical study (${isrctnId.toUpperCase()}) in ISRCTN.`,
+        countries,
+        url: `https://www.isrctn.com/${isrctnId.toUpperCase()}`,
+        evidence_tier: /phase 3/i.test(phaseStr) ? 'Level 2a (Pivotal Phase 3 Registration Trial)' : 'Level 2 (International Registered Clinical Trial)',
+        evidence_score: /phase 3/i.test(phaseStr) ? 90 : 78,
+        data_provenance: 'ISRCTN Registry API (BMC / Springer Nature)',
+        therapeutic_area: area,
+        molecule_or_product: mol
+      });
+    }
+
+    return results;
+  } catch (err: any) {
+    console.warn('ISRCTN scrape notice:', err?.message || err);
+    return [];
+  }
+}
+
+async function scrapeMedRxivBioRxiv(query: string, limit: number = 6): Promise<any[]> {
+  try {
+    const preprintQuery = `(${query}) AND (PUBLISHER:"medRxiv" OR PUBLISHER:"bioRxiv")`;
+    const url = `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(preprintQuery)}&format=json&pageSize=${limit}&resultType=core&sort=P_PDATE_D%20desc`;
+    const res = await fetch(url, {
+      headers: { 'User-Agent': 'LumiDexResearchEngine/2.0' },
+      signal: AbortSignal.timeout(7000)
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    const items = data.resultList?.result || [];
+
+    return items
+      .filter((it: any) => it.title && (it.bookOrReportDetails?.publisher || '').match(/medRxiv|bioRxiv/i))
+      .map((it: any) => {
+        const publisher = /bioRxiv/i.test(it.bookOrReportDetails?.publisher || '') ? 'bioRxiv' : 'medRxiv';
+        const title = String(it.title).replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').replace(/\.$/, '').trim();
+        const authorStr = it.authorString || 'Preprint Authors';
+        const pubYear = it.firstPublicationDate || it.pubYear || 'Recent';
+        const doi = it.doi || '';
+        const citedBy = typeof it.citedByCount === 'number' ? it.citedByCount : 0;
+        const abstract = (it.abstractText || '').replace(/<[^>]+>/g, '').trim();
+
+        const evidence = classifyEvidenceLevel(title, ['Preprint'], abstract);
+        const area = classifyTherapeuticDomain([], [], title, abstract);
+        const mol = extractMoleculeOrProduct([], [], title, abstract, query);
+
+        return {
+          id: `${publisher.toUpperCase()}:${it.id || doi || 'preprint'}`,
+          source_type: `${publisher} Preprint`,
+          title,
+          authors: authorStr,
+          journal: `${publisher} Preprint Server`,
+          pub_year: String(pubYear),
+          doi,
+          pmid: it.pmid || '',
+          citations: citedBy,
+          is_open_access: true,
+          abstract: abstract ? (abstract.length > 800 ? abstract.slice(0, 800) + '...' : abstract) : 'Preprint abstract available via official DOI link.',
+          url: doi ? `https://doi.org/${doi}` : `https://europepmc.org/article/PPR/${it.id || ''}`,
+          evidence_hierarchy: evidence,
+          commercial_relevance: citedBy >= 10 ? 'High' : 'Moderate',
+          data_provenance: `${publisher} (via Europe PMC Preprint Index)`,
+          therapeutic_area: area,
+          molecule_or_product: mol
+        };
+      });
+  } catch (err: any) {
+    console.warn('medRxiv/bioRxiv scrape notice:', err?.message || err);
+    return [];
+  }
+}
+
+async function scrapeOpenAlex(query: string, limit: number = 6): Promise<any[]> {
+  try {
+    const selectFields = 'id,doi,title,publication_year,cited_by_count,open_access,primary_location,authorships,abstract_inverted_index,type';
+    const headers = { 'User-Agent': 'LumiDexResearchEngine/2.0 (mailto:research@healthdex.ai)' };
+
+    // Primary high-signal query: peer-reviewed articles with >5 citations matching title/abstract
+    const primaryUrl = `https://api.openalex.org/works?filter=title_and_abstract.search:${encodeURIComponent(query)},type:article,is_retracted:false,cited_by_count:>5&per-page=${limit}&sort=cited_by_count:desc&select=${selectFields}`;
+    let items: any[] = [];
+
+    const primaryRes = await fetch(primaryUrl, { headers, signal: AbortSignal.timeout(5500) });
+    if (primaryRes.ok) {
+      const data = await primaryRes.json();
+      items = (data.results || []).filter((w: any) => w.title && w.primary_location?.source?.display_name);
+    }
+
+    // Fallback for emerging/niche topics with fewer highly cited papers
+    if (items.length < 2) {
+      const fallbackUrl = `https://api.openalex.org/works?filter=title_and_abstract.search:${encodeURIComponent(query)},type:article,is_retracted:false&per-page=${limit}&sort=relevance_score:desc&select=${selectFields}`;
+      const fbRes = await fetch(fallbackUrl, { headers, signal: AbortSignal.timeout(5500) });
+      if (fbRes.ok) {
+        const fbData = await fbRes.json();
+        const extra = (fbData.results || []).filter((w: any) => w.title && w.primary_location?.source?.display_name);
+        const seen = new Set(items.map((w: any) => w.id));
+        for (const w of extra) {
+          if (!seen.has(w.id)) {
+            items.push(w);
+            seen.add(w.id);
+          }
+        }
+      }
+    }
+
+    return items.slice(0, limit).map((w: any) => {
+      const oaShortId = String(w.id || '').replace('https://openalex.org/', '');
+      const cleanDoi = String(w.doi || '').replace(/^https?:\/\/doi\.org\//i, '');
+      const title = String(w.title).replace(/<[^>]+>/g, '').trim();
+      const journal = w.primary_location?.source?.display_name || 'Peer-Reviewed Journal';
+      const pubYear = w.publication_year ? String(w.publication_year) : 'Recent';
+      const citedBy = typeof w.cited_by_count === 'number' ? w.cited_by_count : 0;
+      const isOA = Boolean(w.open_access?.is_oa);
+      const oaUrl = w.open_access?.oa_url || '';
+
+      const authorsArr = (w.authorships || []).slice(0, 4).map((a: any) => a.author?.display_name).filter(Boolean);
+      const authors = authorsArr.join(', ') + ((w.authorships || []).length > 4 ? ' et al.' : '');
+      const institutions = Array.from(new Set(
+        (w.authorships || [])
+          .flatMap((a: any) => (a.institutions || []).map((inst: any) => inst.display_name))
+          .filter(Boolean)
+      )).slice(0, 3) as string[];
+
+      const abstract = reconstructOpenAlexAbstract(w.abstract_inverted_index);
+      const evidence = classifyEvidenceLevel(title, ['Journal Article'], abstract);
+      const area = classifyTherapeuticDomain([], [], title, abstract);
+      const mol = extractMoleculeOrProduct([], [], title, abstract, query);
+
+      return {
+        id: `OAX:${oaShortId || 'work'}`,
+        openalex_id: oaShortId,
+        source_type: 'OpenAlex Scholarly Index',
+        title,
+        authors: authors || 'Academic Investigators',
+        institutions,
+        journal,
+        pub_year: pubYear,
+        doi: cleanDoi,
+        citations: citedBy,
+        is_open_access: isOA,
+        oa_url: oaUrl,
+        abstract: abstract ? (abstract.length > 800 ? abstract.slice(0, 800) + '...' : abstract) : 'Abstract not indexed in OpenAlex metadata; full bibliographic record available via source link.',
+        url: cleanDoi ? `https://doi.org/${cleanDoi}` : (w.id || 'https://openalex.org/'),
+        evidence_hierarchy: evidence,
+        commercial_relevance: citedBy >= 50 ? 'High' : 'Moderate',
+        data_provenance: 'OpenAlex Open Scholarly Graph API',
+        therapeutic_area: area,
+        molecule_or_product: mol
+      };
+    });
+  } catch (err: any) {
+    console.warn('OpenAlex scrape notice:', err?.message || err);
+    return [];
+  }
+}
+
+async function scrapeOpenFDA(query: string, limit: number = 4): Promise<any[]> {
+  try {
+    const candidates = extractCandidateDrugTerms(query);
+    if (candidates.length === 0) return [];
+
+    const term = candidates[0];
+    const safeTerm = term.replace(/[^a-zA-Z0-9\s-]/g, '').trim();
+    if (!safeTerm || safeTerm.length < 3) return [];
+    const encoded = encodeURIComponent(safeTerm);
+
+    const [drugsRes, labelRes, eventsRes] = await Promise.allSettled([
+      fetch(`https://api.fda.gov/drug/drugsfda.json?search=products.active_ingredients.name:${encoded}+OR+openfda.brand_name:${encoded}&limit=${limit}`, {
+        signal: AbortSignal.timeout(7000)
+      }),
+      fetch(`https://api.fda.gov/drug/label.json?search=openfda.generic_name:${encoded}+OR+openfda.brand_name:${encoded}&limit=2`, {
+        signal: AbortSignal.timeout(7000)
+      }),
+      fetch(`https://api.fda.gov/drug/event.json?search=patient.drug.medicinalproduct:${encoded}&count=patient.reaction.reactionmeddrapt.exact&limit=6`, {
+        signal: AbortSignal.timeout(7000)
+      })
+    ]);
+
+    const drugsData = drugsRes.status === 'fulfilled' && drugsRes.value.ok ? await drugsRes.value.json().catch(() => null) : null;
+    const labelData = labelRes.status === 'fulfilled' && labelRes.value.ok ? await labelRes.value.json().catch(() => null) : null;
+    const eventsData = eventsRes.status === 'fulfilled' && eventsRes.value.ok ? await eventsRes.value.json().catch(() => null) : null;
+
+    const topAdverseEvents: Array<{ term: string; count: number }> = (eventsData?.results || [])
+      .filter((e: any) => e?.term && typeof e?.count === 'number')
+      .slice(0, 6)
+      .map((e: any) => ({ term: String(e.term), count: Number(e.count) }));
+
+    const primaryLabel = (labelData?.results || [])[0] || null;
+    const labelBoxedWarning = Array.isArray(primaryLabel?.boxed_warning) && primaryLabel.boxed_warning[0]
+      ? String(primaryLabel.boxed_warning[0]).replace(/\s+/g, ' ').trim()
+      : '';
+    const labelIndications = Array.isArray(primaryLabel?.indications_and_usage) && primaryLabel.indications_and_usage[0]
+      ? String(primaryLabel.indications_and_usage[0]).replace(/\s+/g, ' ').trim()
+      : '';
+    const labelPharmClass: string[] = primaryLabel?.openfda?.pharm_class_epc || [];
+
+    const results: any[] = [];
+    const seenApps = new Set<string>();
+    const termLower = safeTerm.toLowerCase();
+
+    for (const rec of (drugsData?.results || [])) {
+      const appNum = String(rec.application_number || '').trim();
+      if (!appNum || seenApps.has(appNum)) continue;
+
+      const products = Array.isArray(rec.products) ? rec.products : [];
+      const activeIngredients = Array.from(new Set(
+        products.flatMap((p: any) => (p.active_ingredients || []).map((ai: any) => ai.name)).filter(Boolean)
+      )) as string[];
+      const brandNames = Array.from(new Set([
+        ...(rec.openfda?.brand_name || []),
+        ...products.map((p: any) => p.brand_name).filter(Boolean)
+      ])) as string[];
+      const genericNames = Array.from(new Set([
+        ...(rec.openfda?.generic_name || []),
+        ...activeIngredients
+      ])) as string[];
+
+      // Strict validation: returned FDA record must actually match the searched term
+      const matchPool = [...brandNames, ...genericNames, ...activeIngredients].join(' ').toLowerCase();
+      if (!matchPool.includes(termLower)) continue;
+
+      seenApps.add(appNum);
+
+      // Extract earliest original approval submission date if present
+      const submissions = Array.isArray(rec.submissions) ? rec.submissions : [];
+      const origAp = submissions.find((s: any) => s.submission_type === 'ORIG' && s.submission_status === 'AP')
+        || submissions.find((s: any) => s.submission_status === 'AP')
+        || submissions[0];
+      const rawDate = origAp?.submission_status_date ? String(origAp.submission_status_date) : '';
+      const formattedDate = /^\d{8}$/.test(rawDate)
+        ? `${rawDate.slice(0, 4)}-${rawDate.slice(4, 6)}-${rawDate.slice(6, 8)}`
+        : (rawDate || 'FDA Approved');
+
+      const dosageForms = Array.from(new Set(products.map((p: any) => p.dosage_form).filter(Boolean))).slice(0, 3) as string[];
+      const routes = Array.from(new Set(products.map((p: any) => p.route).filter(Boolean))).slice(0, 3) as string[];
+      const numericAppNo = appNum.replace(/[^\d]/g, '');
+      const displayBrand = brandNames[0] || genericNames[0] || safeTerm;
+      const displayGeneric = genericNames[0] || safeTerm;
+      const pharmClasses = (rec.openfda?.pharm_class_epc || labelPharmClass || []).slice(0, 3) as string[];
+
+      const area = classifyTherapeuticDomain(pharmClasses, [], `${displayBrand} ${displayGeneric}`, labelIndications);
+
+      results.push({
+        id: appNum,
+        source_type: 'openFDA Regulatory & Safety',
+        title: `${displayBrand} (${displayGeneric}) — ${appNum}`,
+        brand_name: displayBrand,
+        generic_name: displayGeneric,
+        application_number: appNum,
+        sponsor: rec.sponsor_name || 'FDA Application Holder',
+        approval_date: formattedDate,
+        marketing_status: products[0]?.marketing_status || 'Approved',
+        dosage_forms: dosageForms,
+        routes,
+        pharm_class: pharmClasses,
+        has_boxed_warning: Boolean(labelBoxedWarning),
+        boxed_warning_excerpt: labelBoxedWarning ? (labelBoxedWarning.length > 420 ? labelBoxedWarning.slice(0, 420) + '...' : labelBoxedWarning) : '',
+        indications_excerpt: labelIndications ? (labelIndications.length > 520 ? labelIndications.slice(0, 520) + '...' : labelIndications) : '',
+        faers_top_reactions: topAdverseEvents,
+        url: numericAppNo
+          ? `https://www.accessdata.fda.gov/scripts/cder/daf/index.cfm?event=overview.process&ApplNo=${numericAppNo}`
+          : `https://dailymed.nlm.nih.gov/dailymed/search.cfm?query=${encodeURIComponent(displayGeneric)}`,
+        data_provenance: 'U.S. FDA openFDA API (Drugs@FDA + Labeling + FAERS)',
+        therapeutic_area: area,
+        molecule_or_product: displayGeneric
+      });
+    }
+
+    // If Drugs@FDA had no direct application match but FDA label matched cleanly, still surface the verified label record
+    if (results.length === 0 && primaryLabel) {
+      const brand = primaryLabel.openfda?.brand_name?.[0] || safeTerm;
+      const generic = primaryLabel.openfda?.generic_name?.[0] || safeTerm;
+      const matchPool = `${brand} ${generic}`.toLowerCase();
+      if (matchPool.includes(termLower)) {
+        const setId = primaryLabel.set_id || `FDA:${safeTerm.toUpperCase()}`;
+        results.push({
+          id: `FDA-LABEL:${String(setId).slice(0, 12).toUpperCase()}`,
+          source_type: 'openFDA Drug Label & FAERS',
+          title: `${brand} (${generic}) — FDA Prescribing Label`,
+          brand_name: brand,
+          generic_name: generic,
+          application_number: primaryLabel.openfda?.application_number?.[0] || 'FDA Label',
+          sponsor: primaryLabel.openfda?.manufacturer_name?.[0] || 'FDA Registered Manufacturer',
+          approval_date: primaryLabel.effective_time && /^\d{8}$/.test(primaryLabel.effective_time)
+            ? `${primaryLabel.effective_time.slice(0, 4)}-${primaryLabel.effective_time.slice(4, 6)}-${primaryLabel.effective_time.slice(6, 8)}`
+            : 'Current Label',
+          marketing_status: 'Marketed',
+          dosage_forms: [],
+          routes: primaryLabel.openfda?.route || [],
+          pharm_class: labelPharmClass.slice(0, 3),
+          has_boxed_warning: Boolean(labelBoxedWarning),
+          boxed_warning_excerpt: labelBoxedWarning ? (labelBoxedWarning.length > 420 ? labelBoxedWarning.slice(0, 420) + '...' : labelBoxedWarning) : '',
+          indications_excerpt: labelIndications ? (labelIndications.length > 520 ? labelIndications.slice(0, 520) + '...' : labelIndications) : '',
+          faers_top_reactions: topAdverseEvents,
+          url: primaryLabel.set_id
+            ? `https://dailymed.nlm.nih.gov/dailymed/drugInfo.cfm?setid=${encodeURIComponent(primaryLabel.set_id)}`
+            : `https://dailymed.nlm.nih.gov/dailymed/search.cfm?query=${encodeURIComponent(generic)}`,
+          data_provenance: 'U.S. FDA openFDA API (Drug Labeling + FAERS)',
+          therapeutic_area: classifyTherapeuticDomain(labelPharmClass, [], `${brand} ${generic}`, labelIndications),
+          molecule_or_product: generic
+        });
+      }
+    }
+
+    return results.slice(0, limit);
+  } catch (err: any) {
+    console.warn('openFDA scrape notice:', err?.message || err);
+    return [];
+  }
+}
+
+async function scrapeChEMBLAndPubChem(query: string, limit: number = 3): Promise<any[]> {
+  try {
+    const candidates = extractCandidateDrugTerms(query);
+    if (candidates.length === 0) return [];
+
+    const term = candidates[0];
+    const encoded = encodeURIComponent(term);
+
+    // Parallel lookup on ChEMBL (exact name) and PubChem (properties + pharmacology description)
+    const [chemblExactRes, pubchemPropRes, pubchemDescRes] = await Promise.allSettled([
+      fetch(`https://www.ebi.ac.uk/chembl/api/data/molecule.json?pref_name__iexact=${encoded}&limit=${limit}`, {
+        headers: { 'Accept': 'application/json' },
+        signal: AbortSignal.timeout(5500)
+      }),
+      fetch(`https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/${encoded}/property/MolecularFormula,MolecularWeight,IUPACName/JSON`, {
+        signal: AbortSignal.timeout(5000)
+      }),
+      fetch(`https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/${encoded}/description/JSON`, {
+        signal: AbortSignal.timeout(5000)
+      })
+    ]);
+
+    let chemblMols: any[] = [];
+    if (chemblExactRes.status === 'fulfilled' && chemblExactRes.value.ok) {
+      const data = await chemblExactRes.value.json().catch(() => null);
+      chemblMols = data?.molecules || [];
+    }
+
+    // Secondary ChEMBL lookup by synonym if exact pref_name returned nothing
+    if (chemblMols.length === 0) {
+      try {
+        const synRes = await fetch(
+          `https://www.ebi.ac.uk/chembl/api/data/molecule.json?molecule_synonyms__molecule_synonym__iexact=${encoded}&limit=${limit}`,
+          { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(4500) }
+        );
+        if (synRes.ok) {
+          const synData = await synRes.json().catch(() => null);
+          chemblMols = synData?.molecules || [];
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    const pubchemProp = pubchemPropRes.status === 'fulfilled' && pubchemPropRes.value.ok
+      ? (await pubchemPropRes.value.json().catch(() => null))?.PropertyTable?.Properties?.[0] || null
+      : null;
+
+    const pubchemDescList: any[] = pubchemDescRes.status === 'fulfilled' && pubchemDescRes.value.ok
+      ? (await pubchemDescRes.value.json().catch(() => null))?.InformationList?.Information || []
+      : [];
+    const pubchemDescriptionObj = pubchemDescList.find((info: any) => typeof info?.Description === 'string' && info.Description.length > 40);
+    const pubchemDescription = pubchemDescriptionObj?.Description ? String(pubchemDescriptionObj.Description).trim() : '';
+    const pubchemTitle = pubchemDescList.find((info: any) => info?.Title)?.Title || '';
+
+    const profiles: any[] = [];
+
+    if (chemblMols.length > 0) {
+      const topMol = chemblMols[0];
+      const chemblId = String(topMol.molecule_chembl_id || '');
+      let mechanisms: Array<{ action_type: string; mechanism_of_action: string; target_chembl_id?: string }> = [];
+
+      if (chemblId) {
+        try {
+          const mechRes = await fetch(
+            `https://www.ebi.ac.uk/chembl/api/data/mechanism.json?molecule_chembl_id=${encodeURIComponent(chemblId)}&limit=5`,
+            { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(4500) }
+          );
+          if (mechRes.ok) {
+            const mechData = await mechRes.json().catch(() => null);
+            mechanisms = (mechData?.mechanisms || [])
+              .filter((m: any) => m?.mechanism_of_action)
+              .map((m: any) => ({
+                action_type: m.action_type || 'MODULATOR',
+                mechanism_of_action: m.mechanism_of_action,
+                target_chembl_id: m.target_chembl_id || undefined
+              }));
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
+
+      const maxPhaseNum = topMol.max_phase !== null && topMol.max_phase !== undefined ? Number(topMol.max_phase) : null;
+      const formattedName = topMol.pref_name
+        ? topMol.pref_name.charAt(0).toUpperCase() + topMol.pref_name.slice(1).toLowerCase()
+        : (pubchemTitle || term);
+      const formula = topMol.molecule_properties?.full_molformula || pubchemProp?.MolecularFormula || '';
+      const mw = topMol.molecule_properties?.full_mwt || pubchemProp?.MolecularWeight || '';
+      const cid = pubchemProp?.CID ? String(pubchemProp.CID) : '';
+
+      const area = classifyTherapeuticDomain(
+        mechanisms.map((m) => m.mechanism_of_action),
+        [],
+        formattedName,
+        pubchemDescription
+      );
+
+      profiles.push({
+        id: chemblId,
+        source_type: cid ? 'ChEMBL + PubChem Molecular Profile' : 'ChEMBL Molecular Profile',
+        title: `${formattedName} (${chemblId})`,
+        name: formattedName,
+        chembl_id: chemblId,
+        pubchem_cid: cid || undefined,
+        molecule_type: topMol.molecule_type || 'Therapeutic Compound',
+        max_phase: Number.isFinite(maxPhaseNum) ? maxPhaseNum : null,
+        first_approval: topMol.first_approval || null,
+        black_box_warning: Boolean(topMol.black_box_warning === 1),
+        atc_classifications: Array.isArray(topMol.atc_classifications) ? topMol.atc_classifications : [],
+        molecular_formula: formula || undefined,
+        molecular_weight: mw ? String(mw) : undefined,
+        mechanisms,
+        description: pubchemDescription || (mechanisms[0]?.mechanism_of_action ? `Verified mechanism of action: ${mechanisms[0].mechanism_of_action}.` : ''),
+        url: `https://www.ebi.ac.uk/chembl/compound_report_card/${encodeURIComponent(chemblId)}/`,
+        pubchem_url: cid ? `https://pubchem.ncbi.nlm.nih.gov/compound/${cid}` : undefined,
+        data_provenance: cid ? 'EMBL-EBI ChEMBL Database & NCBI PubChem REST API' : 'EMBL-EBI ChEMBL Database REST API',
+        therapeutic_area: area,
+        molecule_or_product: formattedName
+      });
+    } else if (pubchemProp?.CID) {
+      const cid = String(pubchemProp.CID);
+      const formattedName = pubchemTitle || (term.charAt(0).toUpperCase() + term.slice(1));
+      const area = classifyTherapeuticDomain([], [], formattedName, pubchemDescription);
+
+      profiles.push({
+        id: `CID:${cid}`,
+        source_type: 'PubChem Molecular Profile',
+        title: `${formattedName} (PubChem CID ${cid})`,
+        name: formattedName,
+        pubchem_cid: cid,
+        molecule_type: 'Chemical / Biomedical Compound',
+        max_phase: null,
+        first_approval: null,
+        black_box_warning: false,
+        atc_classifications: [],
+        molecular_formula: pubchemProp.MolecularFormula || undefined,
+        molecular_weight: pubchemProp.MolecularWeight ? String(pubchemProp.MolecularWeight) : undefined,
+        mechanisms: [],
+        description: pubchemDescription || (pubchemProp.IUPACName ? `IUPAC: ${pubchemProp.IUPACName}` : ''),
+        url: `https://pubchem.ncbi.nlm.nih.gov/compound/${cid}`,
+        pubchem_url: `https://pubchem.ncbi.nlm.nih.gov/compound/${cid}`,
+        data_provenance: 'NCBI PubChem PUG REST API',
+        therapeutic_area: area,
+        molecule_or_product: formattedName
+      });
+    }
+
+    return profiles.slice(0, limit);
+  } catch (err: any) {
+    console.warn('ChEMBL/PubChem scrape notice:', err?.message || err);
+    return [];
+  }
+}
+
+async function scrapeNIHReporter(query: string, limit: number = 6): Promise<any[]> {
+  try {
+    const res = await fetch('https://api.reporter.nih.gov/v2/projects/search', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'User-Agent': 'LumiDexResearchEngine/2.0'
+      },
+      body: JSON.stringify({
+        criteria: {
+          advanced_text_search: {
+            operator: 'and',
+            search_field: 'projecttitle,terms',
+            search_text: query
+          }
+        },
+        include_fields: [
+          'ApplId', 'ProjectNum', 'ProjectTitle', 'AbstractText', 'AwardAmount',
+          'FiscalYear', 'Organization', 'PrincipalInvestigators', 'AgencyIcAdmin',
+          'ProjectStartDate', 'ProjectEndDate', 'ProjectDetailUrl'
+        ],
+        offset: 0,
+        limit
+      }),
+      signal: AbortSignal.timeout(5500)
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    const items = data.results || [];
+
+    return items
+      .filter((p: any) => p?.project_num && p?.project_title)
+      .map((p: any) => {
+        const pis = (p.principal_investigators || [])
+          .map((pi: any) => pi.full_name)
+          .filter(Boolean)
+          .slice(0, 3);
+        const orgName = p.organization?.org_name || 'NIH Grant Recipient';
+        const orgLoc = [p.organization?.org_city, p.organization?.org_state].filter(Boolean).join(', ');
+        const icAbbr = p.agency_ic_admin?.abbreviation || 'NIH';
+        const icName = p.agency_ic_admin?.name || 'National Institutes of Health';
+        const awardAmount = typeof p.award_amount === 'number' && p.award_amount > 0 ? p.award_amount : null;
+        const abstract = p.abstract_text ? String(p.abstract_text).replace(/\s+/g, ' ').trim() : '';
+        const area = classifyTherapeuticDomain([], [], p.project_title, abstract);
+        const mol = extractMoleculeOrProduct([], [], p.project_title, abstract, query);
+
+        return {
+          id: String(p.project_num),
+          appl_id: p.appl_id ? String(p.appl_id) : undefined,
+          source_type: 'NIH RePORTER Funded Grant',
+          title: String(p.project_title).trim(),
+          principal_investigators: pis.length > 0 ? pis.join(', ') : 'Principal Investigator',
+          organization: orgName,
+          location: orgLoc || undefined,
+          nih_institute: icAbbr,
+          nih_institute_name: icName,
+          fiscal_year: p.fiscal_year || null,
+          award_amount: awardAmount,
+          start_date: p.project_start_date ? String(p.project_start_date).slice(0, 10) : undefined,
+          end_date: p.project_end_date ? String(p.project_end_date).slice(0, 10) : undefined,
+          abstract: abstract ? (abstract.length > 800 ? abstract.slice(0, 800) + '...' : abstract) : 'NIH funded research project abstract available on RePORTER.',
+          url: p.project_detail_url || (p.appl_id ? `https://reporter.nih.gov/project-details/${p.appl_id}` : 'https://reporter.nih.gov/'),
+          data_provenance: 'NIH RePORTER v2 Official Grants API',
+          therapeutic_area: area,
+          molecule_or_product: mol
+        };
+      });
+  } catch (err: any) {
+    console.warn('NIH RePORTER scrape notice:', err?.message || err);
+    return [];
+  }
+}
+
 async function runNativeBiomedicalScraper(
   query: string,
   therapeuticArea: string = 'all',
@@ -1533,18 +2384,75 @@ async function runNativeBiomedicalScraper(
   limit: number = 8
 ): Promise<any | null> {
   const t0 = Date.now();
-  const [trialsRes, pubmedRes, epmcRes] = await Promise.allSettled([
+  const secondaryLimit = Math.max(Math.min(limit, 6), 4);
+
+  const [
+    ctGovRes,
+    isrctnRes,
+    pubmedRes,
+    epmcRes,
+    preprintRes,
+    openAlexRes,
+    openFdaRes,
+    chemblRes,
+    nihRes
+  ] = await Promise.allSettled([
     source === 'all' || source === 'clinicaltrials' ? scrapeClinicalTrials(query, limit) : Promise.resolve([]),
+    source === 'all' || source === 'isrctn' ? scrapeISRCTN(query, secondaryLimit) : Promise.resolve([]),
     source === 'all' || source === 'pubmed' ? scrapePubMed(query, limit) : Promise.resolve([]),
-    source === 'all' || source === 'europepmc' ? scrapeEuropePMC(query, Math.max(limit - 2, 4)) : Promise.resolve([])
+    source === 'all' || source === 'europepmc' ? scrapeEuropePMC(query, Math.max(limit - 2, 4)) : Promise.resolve([]),
+    source === 'all' || source === 'preprints' ? scrapeMedRxivBioRxiv(query, secondaryLimit) : Promise.resolve([]),
+    source === 'all' || source === 'openalex' ? scrapeOpenAlex(query, secondaryLimit) : Promise.resolve([]),
+    source === 'all' || source === 'openfda' ? scrapeOpenFDA(query, 4) : Promise.resolve([]),
+    source === 'all' || source === 'chembl' ? scrapeChEMBLAndPubChem(query, 3) : Promise.resolve([]),
+    source === 'all' || source === 'nihreporter' ? scrapeNIHReporter(query, secondaryLimit) : Promise.resolve([])
   ]);
 
-  const trials = trialsRes.status === 'fulfilled' ? trialsRes.value : [];
-  const literature = pubmedRes.status === 'fulfilled' ? pubmedRes.value : [];
-  const preprints = epmcRes.status === 'fulfilled' ? epmcRes.value : [];
+  const ctGovTrials = ctGovRes.status === 'fulfilled' ? ctGovRes.value : [];
+  const isrctnTrials = isrctnRes.status === 'fulfilled' ? isrctnRes.value : [];
+  const trials = [...ctGovTrials, ...isrctnTrials];
 
-  const totalScraped = trials.length + literature.length + preprints.length;
-  if (totalScraped === 0) {
+  const literature = pubmedRes.status === 'fulfilled' ? pubmedRes.value : [];
+  const epmcGeneral = epmcRes.status === 'fulfilled' ? epmcRes.value : [];
+  const medBioPreprints = preprintRes.status === 'fulfilled' ? preprintRes.value : [];
+
+  // Deduplicate Europe PMC & medRxiv/bioRxiv preprints by normalized DOI or title
+  const seenPreprintKeys = new Set<string>();
+  const preprints: any[] = [];
+  for (const item of [...medBioPreprints, ...epmcGeneral]) {
+    const key = (item.doi || item.title || item.id || '').toLowerCase().trim();
+    if (key && !seenPreprintKeys.has(key)) {
+      seenPreprintKeys.add(key);
+      preprints.push(item);
+    }
+  }
+
+  // Deduplicate OpenAlex against PubMed & Europe PMC DOIs so the same paper isn't double-counted
+  const existingDois = new Set(
+    [...literature, ...preprints]
+      .map((item) => String(item.doi || '').toLowerCase().trim())
+      .filter(Boolean)
+  );
+  const rawOpenAlex = openAlexRes.status === 'fulfilled' ? openAlexRes.value : [];
+  const openAlex = rawOpenAlex.filter((w: any) => {
+    const d = String(w.doi || '').toLowerCase().trim();
+    return !d || !existingDois.has(d);
+  });
+
+  const fdaRegulatory = openFdaRes.status === 'fulfilled' ? openFdaRes.value : [];
+  const molecularProfiles = chemblRes.status === 'fulfilled' ? chemblRes.value : [];
+  const nihGrants = nihRes.status === 'fulfilled' ? nihRes.value : [];
+
+  const totalScraped =
+    trials.length +
+    literature.length +
+    preprints.length +
+    openAlex.length +
+    fdaRegulatory.length +
+    molecularProfiles.length +
+    nihGrants.length;
+
+  if (totalScraped === 0 && source === 'all') {
     return null;
   }
 
@@ -1564,7 +2472,7 @@ async function runNativeBiomedicalScraper(
 
     if (t.is_commercial_industry) {
       sponsorCounts['Industry / Biopharma']++;
-    } else if (t.sponsor_class === 'NIH' || (t.sponsor || '').includes('Hospital') || (t.sponsor || '').includes('University')) {
+    } else if (t.sponsor_class === 'NIH' || /Hospital|University|NHS|Institute|Medical Center/i.test(t.sponsor || '')) {
       sponsorCounts['Academic / Hospital / NIH']++;
     } else {
       sponsorCounts['Other Collaborations']++;
@@ -1576,7 +2484,7 @@ async function runNativeBiomedicalScraper(
   }
 
   const evidenceCounts: Record<string, number> = { 'Level 1 (SR/RCT)': 0, 'Level 2 (Cohort/Controlled)': 0, 'Level 3 (RWE/Retrospective)': 0, 'Level 4 (Preclinical)': 0 };
-  for (const it of [...literature, ...preprints]) {
+  for (const it of [...literature, ...preprints, ...openAlex]) {
     const lvl = it.evidence_hierarchy?.level || '';
     if (lvl.includes('1')) evidenceCounts['Level 1 (SR/RCT)']++;
     else if (lvl.includes('2')) evidenceCounts['Level 2 (Cohort/Controlled)']++;
@@ -1585,17 +2493,37 @@ async function runNativeBiomedicalScraper(
   }
   evidenceCounts['Level 2 (Cohort/Controlled)'] += trials.length;
 
-  const areas = [...trials, ...literature, ...preprints].map(i => i.therapeutic_area).filter(Boolean);
+  const areas = [
+    ...trials,
+    ...literature,
+    ...openAlex,
+    ...preprints,
+    ...fdaRegulatory,
+    ...molecularProfiles,
+    ...nihGrants
+  ].map((i) => i.therapeutic_area).filter(Boolean);
   const dominantArea = therapeuticArea !== 'all' && therapeuticArea ? therapeuticArea : (areas[0] || 'Biomedical & Clinical Science');
 
-  const industryShare = trials.length > 0 ? (sponsorCounts['Industry / Biopharma'] / trials.length) * 100 : 50;
-  const p3Ratio = trials.length > 0 ? (phaseCounts['Phase 3'] / trials.length) * 100 : 25;
-  const commercialScore = Math.min(Math.max(Math.round(industryShare * 0.45 + p3Ratio * 0.40 + 25), 20), 98);
+  const industryShare = trials.length > 0 ? (sponsorCounts['Industry / Biopharma'] / trials.length) * 100 : 0;
+  const p3Ratio = trials.length > 0 ? (phaseCounts['Phase 3'] / trials.length) * 100 : 0;
+  const fdaBoost = fdaRegulatory.length > 0 ? 15 : 0;
+  const commercialScore = Math.min(Math.max(Math.round(industryShare * 0.45 + p3Ratio * 0.40 + 20 + fdaBoost), 20), 98);
 
   const highEv = evidenceCounts['Level 1 (SR/RCT)'] + phaseCounts['Phase 3'];
   const clinicalScore = Math.min(Math.max(Math.round((highEv / Math.max(totalScraped, 1)) * 120 + 45), 30), 96);
 
   const durationSec = parseFloat(((Date.now() - t0) / 1000).toFixed(2));
+
+  const activeSources: string[] = [];
+  if (literature.length > 0) activeSources.push('NCBI PubMed');
+  if (ctGovTrials.length > 0) activeSources.push('ClinicalTrials.gov');
+  if (isrctnTrials.length > 0) activeSources.push('ISRCTN');
+  if (epmcGeneral.length > 0) activeSources.push('Europe PMC');
+  if (medBioPreprints.length > 0) activeSources.push('medRxiv/bioRxiv');
+  if (openAlex.length > 0) activeSources.push('OpenAlex');
+  if (fdaRegulatory.length > 0) activeSources.push('openFDA');
+  if (molecularProfiles.length > 0) activeSources.push('ChEMBL/PubChem');
+  if (nihGrants.length > 0) activeSources.push('NIH RePORTER');
 
   return {
     status: 'success',
@@ -1604,22 +2532,31 @@ async function runNativeBiomedicalScraper(
     source,
     timestamp: new Date().toISOString(),
     execution_duration_sec: durationSec,
+    active_sources: activeSources,
     metrics: {
       total_records_analyzed: totalScraped,
       summary_counts: {
         total_studies_scraped: totalScraped,
         pubmed_papers: literature.length,
         clinical_trials: trials.length,
+        isrctn_trials: isrctnTrials.length,
         europe_pmc_preprints: preprints.length,
+        preprints_medrxiv_biorxiv: medBioPreprints.length,
+        openalex_papers: openAlex.length,
+        fda_regulatory_records: fdaRegulatory.length,
+        molecular_profiles: molecularProfiles.length,
+        nih_grants: nihGrants.length,
         healthcare_datasets_matched: STANDARD_HEALTHCARE_DATASETS.length,
-        total_patients_enrolled: totalEnrollment || (trials.length * 450),
+        total_patients_enrolled: totalEnrollment,
         actively_recruiting_trials: recruitingCount
       },
       commercial_analytics: {
         maturity_index: commercialScore,
         industry_pipeline_share_pct: Math.round(industryShare),
-        commercial_opportunity_tier: commercialScore > 75 ? 'High Growth / Late-Stage Registration' : (commercialScore > 55 ? 'Accelerating Clinical Development' : 'Early Discovery / Investigative'),
-        regulatory_density: `${phaseCounts['Phase 3']} Phase 3 Registration Protocols Detected`,
+        commercial_opportunity_tier: fdaRegulatory.length > 0
+          ? 'FDA-Approved / Commercialized & Expanding'
+          : (commercialScore > 75 ? 'High Growth / Late-Stage Registration' : (commercialScore > 55 ? 'Accelerating Clinical Development' : 'Early Discovery / Investigative')),
+        regulatory_density: `${phaseCounts['Phase 3']} Phase 3 Protocols · ${fdaRegulatory.length} FDA Records`,
         market_indicator: industryShare >= 50 ? 'Heavy Biopharma Commercial Investment' : 'Academic & Investigator-Driven Research Dominance'
       },
       clinical_analytics: {
@@ -1634,12 +2571,16 @@ async function runNativeBiomedicalScraper(
     verified_studies: {
       pubmed_literature: literature,
       clinical_trials: trials,
-      europe_pmc_preprints: preprints
+      europe_pmc_preprints: preprints,
+      openalex_literature: openAlex,
+      fda_regulatory: fdaRegulatory,
+      molecular_profiles: molecularProfiles,
+      nih_grants: nihGrants
     },
     healthcare_datasets: STANDARD_HEALTHCARE_DATASETS,
     execution_meta: {
       exit_code: 0,
-      command: 'Native High-Concurrency Live Biomedical Engine (Parallel HTTPS: PubMed + ClinicalTrials.gov + Europe PMC)',
+      command: `Native Multi-Repository Biomedical Engine (${activeSources.join(' + ') || '9 Open APIs'})`,
       server_duration_sec: durationSec,
       stderr_logs: []
     }
@@ -1648,7 +2589,7 @@ async function runNativeBiomedicalScraper(
 
 /**
  * Route: GET /api/assistant/item/:id
- * Retrieves full trial or publication dossier for in-modal inspection.
+ * Retrieves full trial, publication, regulatory, molecular, or grant dossier for in-modal inspection.
  */
 app.get('/api/assistant/item/:id', (req, res) => {
   const { id } = req.params;
@@ -1663,29 +2604,49 @@ app.get('/api/assistant/item/:id', (req, res) => {
     if (paper) return res.json(paper);
   }
 
-  // 2. Search in scraped query data cache
+  // 2. Search in scraped query data cache across all repository arrays
   for (const cached of queryDataCache.values()) {
-    if (cached?.verified_studies) {
-      const trial = cached.verified_studies.clinical_trials?.find((t: any) => t.id.toUpperCase() === cleanId);
+    const vs = cached?.verified_studies;
+    if (vs) {
+      const trial = vs.clinical_trials?.find((t: any) => String(t.id || '').toUpperCase() === cleanId);
       if (trial) return res.json(trial);
 
-      const paper = cached.verified_studies.pubmed_literature?.find((l: any) => String(l.pmid) === cleanId || String(l.id || '').toUpperCase() === cleanId);
+      const paper = vs.pubmed_literature?.find((l: any) => String(l.pmid) === cleanId || String(l.id || '').toUpperCase() === cleanId);
       if (paper) return res.json(paper);
+
+      const epmc = vs.europe_pmc_preprints?.find((p: any) => String(p.id || '').toUpperCase() === cleanId);
+      if (epmc) return res.json(epmc);
+
+      const oax = vs.openalex_literature?.find((w: any) => String(w.id || '').toUpperCase() === cleanId || String(w.openalex_id || '').toUpperCase() === cleanId);
+      if (oax) return res.json(oax);
+
+      const fda = vs.fda_regulatory?.find((f: any) => String(f.id || '').toUpperCase() === cleanId || String(f.application_number || '').toUpperCase() === cleanId);
+      if (fda) return res.json(fda);
+
+      const mol = vs.molecular_profiles?.find((m: any) => String(m.id || '').toUpperCase() === cleanId || String(m.chembl_id || '').toUpperCase() === cleanId);
+      if (mol) return res.json(mol);
+
+      const grant = vs.nih_grants?.find((g: any) => String(g.id || '').toUpperCase() === cleanId);
+      if (grant) return res.json(grant);
     }
   }
 
-  // Fallback synthetic item if not found
-  const isTrial = cleanId.startsWith('NCT');
+  // Fallback reference item if not cached
+  const isCT = cleanId.startsWith('NCT');
+  const isIsrctn = cleanId.startsWith('ISRCTN');
+  const isTrial = isCT || isIsrctn;
   return res.json({
     id: cleanId,
     title: isTrial ? `Clinical Trial Protocol ${cleanId}` : `PubMed Indexed Publication (PMID: ${cleanId})`,
     phase: isTrial ? 'Clinical Protocol' : undefined,
-    status: isTrial ? 'COMPLETED' : undefined,
-    sponsor: isTrial ? 'Clinical Trials Registry' : 'NLM / PubMed',
+    status: isTrial ? 'REGISTERED' : undefined,
+    sponsor: isIsrctn ? 'ISRCTN Registry' : (isTrial ? 'ClinicalTrials.gov Registry' : 'NLM / PubMed'),
     authors: isTrial ? 'Protocol Investigators' : 'Biomedical Authors',
     journal: isTrial ? undefined : 'Peer-Reviewed Biomedical Literature',
     pub_date: 'Recent',
-    url: isTrial ? `https://clinicaltrials.gov/study/${cleanId}` : `https://pubmed.ncbi.nlm.nih.gov/${cleanId.replace(/\D/g, '')}`,
+    url: isIsrctn
+      ? `https://www.isrctn.com/${cleanId}`
+      : (isCT ? `https://clinicaltrials.gov/study/${cleanId}` : `https://pubmed.ncbi.nlm.nih.gov/${cleanId.replace(/\D/g, '')}`),
     abstract: `Verified medical evidence record registered under identifier ${cleanId}.`
   });
 });
@@ -1710,6 +2671,10 @@ app.post('/api/assistant/chat', async (req, res) => {
   let area = assessment.domain || studyData?.therapeutic_area || 'Clinical Research';
   let trials: any[] = [];
   let lit: any[] = [];
+  let openAlex: any[] = [];
+  let fdaRecords: any[] = [];
+  let molecularProfiles: any[] = [];
+  let nihGrants: any[] = [];
   let datasets: any[] = studyData?.healthcare_datasets || [];
   let isIndependentQuery = assessment.isIndependent;
 
@@ -1721,14 +2686,25 @@ app.post('/api/assistant/chat', async (req, res) => {
     area = repo.domain;
     activeDisplay = repo.display;
     activeQuery = repo.query;
+    // Also enrich with live workspace extended repositories if the active search matches the same topic
+    if (!isIndependentQuery && studyData?.verified_studies) {
+      openAlex = studyData.verified_studies.openalex_literature || [];
+      fdaRecords = studyData.verified_studies.fda_regulatory || [];
+      molecularProfiles = studyData.verified_studies.molecular_profiles || [];
+      nihGrants = studyData.verified_studies.nih_grants || [];
+    }
   } 
   // 2. If it is an independent query not in the pre-indexed repository, search or scrape the underlying database
   else if (assessment.isIndependent && assessment.topic) {
     // Check in-memory query cache first
-    const cached = queryDataCache.get(assessment.topic.toLowerCase().trim());
+    const cached = queryDataCache.get(`${assessment.topic.toLowerCase().trim()}::all::all`);
     if (cached?.verified_studies) {
       trials = cached.verified_studies.clinical_trials || [];
       lit = cached.verified_studies.pubmed_literature || [];
+      openAlex = cached.verified_studies.openalex_literature || [];
+      fdaRecords = cached.verified_studies.fda_regulatory || [];
+      molecularProfiles = cached.verified_studies.molecular_profiles || [];
+      nihGrants = cached.verified_studies.nih_grants || [];
       area = cached.therapeutic_area || assessment.domain || 'Clinical Research';
       datasets = cached.healthcare_datasets || datasets;
     } else {
@@ -1737,6 +2713,10 @@ app.post('/api/assistant/chat', async (req, res) => {
       if (independentData?.verified_studies) {
         trials = independentData.verified_studies.clinical_trials || [];
         lit = independentData.verified_studies.pubmed_literature || [];
+        openAlex = independentData.verified_studies.openalex_literature || [];
+        fdaRecords = independentData.verified_studies.fda_regulatory || [];
+        molecularProfiles = independentData.verified_studies.molecular_profiles || [];
+        nihGrants = independentData.verified_studies.nih_grants || [];
         area = independentData.therapeutic_area || assessment.domain || 'Clinical Research';
         datasets = independentData.healthcare_datasets || datasets;
       }
@@ -1746,12 +2726,17 @@ app.post('/api/assistant/chat', async (req, res) => {
   else {
     trials = studyData?.verified_studies?.clinical_trials || [];
     lit = studyData?.verified_studies?.pubmed_literature || [];
+    openAlex = studyData?.verified_studies?.openalex_literature || [];
+    fdaRecords = studyData?.verified_studies?.fda_regulatory || [];
+    molecularProfiles = studyData?.verified_studies?.molecular_profiles || [];
+    nihGrants = studyData?.verified_studies?.nih_grants || [];
     area = studyData?.therapeutic_area || 'Clinical Research';
   }
 
   // Build clean clinical context payload for reasoning
   const trialsContext = trials.slice(0, 8).map((t: any) => ({
     id: t.id,
+    registry: t.source_type,
     title: t.title,
     phase: t.phase,
     status: t.status,
@@ -1772,6 +2757,48 @@ app.post('/api/assistant/chat', async (req, res) => {
     abstract: l.abstract ? l.abstract.slice(0, 350) : ''
   }));
 
+  const openAlexContext = openAlex.slice(0, 5).map((o: any) => ({
+    id: o.id,
+    doi: o.doi,
+    title: o.title,
+    journal: o.journal,
+    pubYear: o.pub_year,
+    citations: o.citations,
+    abstract: o.abstract ? o.abstract.slice(0, 240) : ''
+  }));
+
+  const fdaContext = fdaRecords.slice(0, 4).map((f: any) => ({
+    id: f.id,
+    applicationNumber: f.application_number,
+    brandName: f.brand_name,
+    genericName: f.generic_name,
+    sponsor: f.sponsor,
+    approvalDate: f.approval_date,
+    boxedWarning: f.boxed_warning_excerpt ? f.boxed_warning_excerpt.slice(0, 220) : undefined,
+    topFaersReactions: (f.faers_top_reactions || []).slice(0, 5)
+  }));
+
+  const molecularContext = molecularProfiles.slice(0, 3).map((m: any) => ({
+    id: m.id,
+    name: m.name,
+    chemblId: m.chembl_id,
+    pubchemCid: m.pubchem_cid,
+    moleculeType: m.molecule_type,
+    formula: m.molecular_formula,
+    maxPhase: m.max_phase,
+    mechanisms: (m.mechanisms || []).slice(0, 3)
+  }));
+
+  const grantsContext = nihGrants.slice(0, 4).map((g: any) => ({
+    id: g.id,
+    title: g.title,
+    organization: g.organization,
+    principalInvestigators: g.principal_investigators,
+    nihInstitute: g.nih_institute,
+    fiscalYear: g.fiscal_year,
+    awardAmount: g.award_amount
+  }));
+
   const previousContext = Array.isArray(history)
     ? history.slice(-4).map((h: any) => `${h.sender === 'user' ? 'User' : 'Assistant'}: ${h.text}`).join('\n')
     : '';
@@ -1788,11 +2815,12 @@ Speak warmly, clearly, and authoritatively like an experienced clinical research
 Do NOT give rigid robotic bullet lists or tell the user to just search themselves in the app. DIRECTLY answer the user's inquiry with clarity, clinical depth, and engaging conversational narrative prose.
 
 QUOTING STUDIES & SUMMARIZING EVIDENCE:
-- DIRECTLY QUOTE specific landmark research studies and clinical trials (e.g., CARTITUDE-4, ZUMA-7, SELECT, STEP-1, DESTINY-Breast03/04, Clarity AD, EMPEROR-Preserved, KEYNOTE trials, etc.).
+- DIRECTLY QUOTE specific landmark research studies, clinical trials (ClinicalTrials.gov & ISRCTN), FDA regulatory dossiers (openFDA Drugs@FDA & FAERS safety reports), molecular mechanisms (ChEMBL / PubChem), OpenAlex citation metrics, and active NIH RePORTER grants when present in the provided context.
 - Use markdown blockquotes to quote key findings:
   > "Exact reported finding or trial conclusion" — *Author et al., Journal (Year)*
 - Cite peer-reviewed medical journals (*New England Journal of Medicine*, *The Lancet*, *JAMA*, *Blood*, *Nature Medicine*), publication dates, and lead authors.
 - Summarize verified endpoints with concrete figures: hazard ratios (HR), relative risk reductions, overall response rates (ORR), median progression-free survival (PFS), overall survival (OS), and key primary outcomes.
+- Only cite FDA application numbers, FAERS adverse event counts, ChEMBL IDs, or NIH grant award amounts that appear verbatim in the provided context.
 - Clarify safety profiles and toxicity management (e.g. cytokine release syndrome CRS, neurotoxicity ICANS, interstitial lung disease ILD, ARIA-E/H).
 - Synthesize what the findings mean for clinical treatment algorithms and drug development pipelines.
 
@@ -1812,8 +2840,12 @@ CONVERSATIONAL CLOSING:
 
       const prompt = `Target Subject Assessed: "${activeDisplay}" (Domain: ${area})
 
-${trialsContext.length > 0 ? `Verified Clinical Trials:\n${JSON.stringify(trialsContext, null, 1)}\n` : ''}
+${trialsContext.length > 0 ? `Verified Clinical Trials (ClinicalTrials.gov & ISRCTN):\n${JSON.stringify(trialsContext, null, 1)}\n` : ''}
 ${litContext.length > 0 ? `Verified PubMed Literature:\n${JSON.stringify(litContext, null, 1)}\n` : ''}
+${openAlexContext.length > 0 ? `Verified OpenAlex Cited Literature:\n${JSON.stringify(openAlexContext, null, 1)}\n` : ''}
+${fdaContext.length > 0 ? `Verified openFDA Approvals & FAERS Safety:\n${JSON.stringify(fdaContext, null, 1)}\n` : ''}
+${molecularContext.length > 0 ? `Verified ChEMBL & PubChem Molecular Profiles:\n${JSON.stringify(molecularContext, null, 1)}\n` : ''}
+${grantsContext.length > 0 ? `Verified NIH RePORTER Funded Grants:\n${JSON.stringify(grantsContext, null, 1)}\n` : ''}
 ${previousContext ? `Conversation History:\n${previousContext}\n` : ''}
 
 User's Question: "${message}"

@@ -113,10 +113,16 @@ export const SearchBar: React.FC<SearchBarProps> = ({
               <span className="font-semibold text-slate-700 block mb-1.5 text-[11px] uppercase tracking-wider">Public Repositories Searched:</span>
               <div className="flex flex-wrap gap-1.5">
                 {[
-                  { id: 'all', label: 'All Sources (PubMed + CT.gov + Europe PMC)', icon: Globe },
+                  { id: 'all', label: 'All 9 Repositories', icon: Globe },
                   { id: 'pubmed', label: 'PubMed / NCBI', icon: BookOpen },
-                  { id: 'clinicaltrials', label: 'ClinicalTrials.gov', icon: FlaskConical },
-                  { id: 'europepmc', label: 'Europe PMC & Preprints', icon: Database },
+                  { id: 'clinicaltrials', label: 'ClinicalTrials.gov & ISRCTN', icon: FlaskConical },
+                  { id: 'isrctn', label: 'ISRCTN Only', icon: FlaskConical },
+                  { id: 'europepmc', label: 'Europe PMC', icon: Database },
+                  { id: 'preprints', label: 'medRxiv / bioRxiv', icon: BookOpen },
+                  { id: 'openalex', label: 'OpenAlex', icon: BookOpen },
+                  { id: 'openfda', label: 'openFDA (Drugs & FAERS)', icon: Database },
+                  { id: 'chembl', label: 'ChEMBL / PubChem', icon: FlaskConical },
+                  { id: 'nihreporter', label: 'NIH RePORTER Grants', icon: Database },
                 ].map((s) => {
                   const Icon = s.icon;
                   const isChecked = source === s.id;

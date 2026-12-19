@@ -25,9 +25,16 @@ export const ClinicalTrialsView: React.FC<ClinicalTrialsViewProps> = ({
   const [phaseFilter, setPhaseFilter] = useState<string>('all');
   const [sponsorFilter, setSponsorFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [registryFilter, setRegistryFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
 
   const filtered = trials.filter((t) => {
+    const isIsrctn = String(t.id || '').toUpperCase().startsWith('ISRCTN');
+    const matchesRegistry =
+      registryFilter === 'all' ||
+      (registryFilter === 'ctgov' && !isIsrctn) ||
+      (registryFilter === 'isrctn' && isIsrctn);
+
     const matchesPhase =
       phaseFilter === 'all' ||
       (t.phase || '').toLowerCase().includes(phaseFilter.toLowerCase());
@@ -45,7 +52,7 @@ export const ClinicalTrialsView: React.FC<ClinicalTrialsViewProps> = ({
     const textToMatch = `${t.title} ${t.official_title} ${t.id} ${t.sponsor} ${(t.interventions || []).join(' ')} ${(t.conditions || []).join(' ')}`.toLowerCase();
     const matchesSearch = !searchQuery.trim() || textToMatch.includes(searchQuery.toLowerCase());
 
-    return matchesPhase && matchesSponsor && matchesStatus && matchesSearch;
+    return matchesRegistry && matchesPhase && matchesSponsor && matchesStatus && matchesSearch;
   });
 
   const getStatusBadge = (status: string) => {
@@ -163,28 +170,51 @@ export const ClinicalTrialsView: React.FC<ClinicalTrialsViewProps> = ({
           </div>
         </div>
 
-        {/* Phase Pill Buttons */}
-        <div className="flex items-center space-x-1.5 overflow-x-auto no-scrollbar pt-1 border-t border-slate-100">
-          <span className="text-[11px] font-medium text-slate-400 pl-1 pr-1">Phase:</span>
-          {[
-            { id: 'all', label: 'All Phases' },
-            { id: '3', label: 'Phase 3 (Registrational)' },
-            { id: '2', label: 'Phase 2' },
-            { id: '1', label: 'Phase 1' },
-            { id: '4', label: 'Phase 4' },
-          ].map((p) => (
-            <button
-              key={p.id}
-              onClick={() => setPhaseFilter(p.id)}
-              className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
-                phaseFilter === p.id
-                  ? 'bg-indigo-600 text-white'
-                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-              }`}
-            >
-              {p.label}
-            </button>
-          ))}
+        {/* Phase & Registry Filter Buttons */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100">
+          <div className="flex items-center space-x-1.5 overflow-x-auto no-scrollbar">
+            <span className="text-[11px] font-medium text-slate-400 pl-1 pr-1">Phase:</span>
+            {[
+              { id: 'all', label: 'All Phases' },
+              { id: '3', label: 'Phase 3 (Registrational)' },
+              { id: '2', label: 'Phase 2' },
+              { id: '1', label: 'Phase 1' },
+              { id: '4', label: 'Phase 4' },
+            ].map((p) => (
+              <button
+                key={p.id}
+                onClick={() => setPhaseFilter(p.id)}
+                className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                  phaseFilter === p.id
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                }`}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center space-x-1.5">
+            <span className="text-[11px] font-medium text-slate-400">Registry:</span>
+            {[
+              { id: 'all', label: 'All' },
+              { id: 'ctgov', label: 'ClinicalTrials.gov' },
+              { id: 'isrctn', label: 'ISRCTN' },
+            ].map((reg) => (
+              <button
+                key={reg.id}
+                onClick={() => setRegistryFilter(reg.id)}
+                className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                  registryFilter === reg.id
+                    ? 'bg-slate-900 text-white'
+                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                }`}
+              >
+                {reg.label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -204,9 +234,17 @@ export const ClinicalTrialsView: React.FC<ClinicalTrialsViewProps> = ({
             >
               <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2 mb-2">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {/* NCT Accession */}
+                  {/* NCT or ISRCTN Accession */}
                   <span className="px-2 py-0.5 rounded text-[11px] font-mono font-bold bg-slate-900 text-white">
                     {trial.id}
+                  </span>
+
+                  <span className={`px-2 py-0.5 rounded text-[11px] font-medium border ${
+                    String(trial.id || '').toUpperCase().startsWith('ISRCTN')
+                      ? 'bg-sky-50 text-sky-800 border-sky-200'
+                      : 'bg-slate-50 text-slate-700 border-slate-200'
+                  }`}>
+                    {String(trial.id || '').toUpperCase().startsWith('ISRCTN') ? 'ISRCTN' : 'ClinicalTrials.gov'}
                   </span>
 
                   {getPhaseBadge(trial.phase)}
@@ -242,14 +280,14 @@ export const ClinicalTrialsView: React.FC<ClinicalTrialsViewProps> = ({
                 <div className="flex items-center space-x-2 self-end sm:self-auto">
                   <span className="text-xs text-slate-500 flex items-center space-x-1 font-medium">
                     <Users className="w-3.5 h-3.5 text-slate-400" />
-                    <span>{trial.enrollment > 0 ? trial.enrollment.toLocaleString() : 'Target'} pts</span>
+                    <span>{trial.enrollment > 0 ? `${trial.enrollment.toLocaleString()} pts` : 'Not reported'}</span>
                   </span>
                   <a
                     href={trial.url}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="p-1 rounded-md hover:bg-slate-100 text-blue-600 hover:text-blue-800 transition-colors"
-                    title="Open on ClinicalTrials.gov"
+                    title={String(trial.id || '').toUpperCase().startsWith('ISRCTN') ? 'Open on ISRCTN Registry' : 'Open on ClinicalTrials.gov'}
                   >
                     <ExternalLink className="w-3.5 h-3.5" />
                   </a>
